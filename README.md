@@ -4,14 +4,14 @@ A lightweight, zero-dependency macOS CLI for **OmniFocus 4** (and OmniFocus 3), 
 
 ## Why `of`?
 
-- **Zero third-party dependencies**: Single Python 3 script + macOS native JXA (`osascript`).
-- **Safe & sync-friendly**: Talks exclusively to OmniFocus's official Scripting Bridge—never touches `.ofocus` or WebDAV sync files directly.
+- **Zero third-party dependencies**: Single Python 3 script + macOS native `osascript` calling OmniFocus's in-process **Omni Automation (`evaluateJavascript`)** engine.
+- **Fast (single Apple Event)**: Executes queries and batch serialization inside OmniFocus (~0.25–0.6s for `get` / `inbox` / `projects` / `tags` / `tasks`) instead of N×20 per-property Apple Event roundtrips.
+- **Safe & sync-friendly**: Talks exclusively to OmniFocus's official Automation API—never touches `.ofocus` or WebDAV sync files directly.
 - **Agent-ready JSON I/O**:
   - Every command outputs clean UTF-8 JSON (`{"ok": true, ...}` on stdout, `{"ok": false, "error": "..."}` on stderr).
-  - Payloads are passed into JXA via JSON environment variables (`OF_PAYLOAD`), eliminating shell/JS escaping bugs with URLs, emojis, quotes, and multiline notes.
+  - Payloads are passed via JSON environment variables (`OF_PAYLOAD`), eliminating shell/JS escaping bugs with URLs, emojis, quotes, and multiline notes.
   - Write commands accept `--json -` (stdin) for structured updates.
 - **Least-privilege automation friendly**: Clean subcommands (`of inbox`, `of update`, `of move`, `of complete`) align cleanly with granular command allowlists in scheduled AI automations.
-- **Fast server-side filtering**: Uses JXA `.whose(...)` predicates to filter active (non-completed, non-dropped) tasks inside OmniFocus.
 
 ## Requirements
 

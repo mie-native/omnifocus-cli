@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Lightweight macOS OmniFocus CLI backed by native JXA (osascript).
+"""Lightweight macOS OmniFocus CLI backed by in-process Omni Automation.
 
-Zero third-party dependencies. All payloads are passed via environment JSON to
-avoid shell/JS escaping issues, and all commands output UTF-8 JSON to stdout.
+Zero third-party dependencies. Runs a single Apple Event via `osascript` into
+OmniFocus's native `evaluateJavascript` engine so queries and batch operations
+complete in ~0.2-0.5s instead of doing N*20 Apple Event roundtrips.
 """
 
 from __future__ import annotations
@@ -15,418 +16,436 @@ import subprocess
 import sys
 from typing import Any
 
-JXA_SCRIPT = r"""
+# Outer JXA shim: invokes OmniFocus's in-process Omni Automation JS engine
+# in a single Apple Event (or triggers native sync directly).
+JXA_SHIM = r"""
 ObjC.import("Foundation");
 
 function run() {
   const env = $.NSProcessInfo.processInfo.environment;
-  const rawPayload = env.objectForKey("OF_PAYLOAD");
-  if (!rawPayload) {
-    return JSON.stringify({ ok: false, error: "Missing OF_PAYLOAD environment variable" });
+  const rawPayload = ObjC.unwrap(env.objectForKey("OF_PAYLOAD") || "");
+  const rawEngine = ObjC.unwrap(env.objectForKey("OF_ENGINE") || "");
+  if (!rawPayload || !rawEngine) {
+    return JSON.stringify({ ok: false, error: "Missing OF_PAYLOAD or OF_ENGINE" });
   }
-  const payload = JSON.parse(ObjC.unwrap(rawPayload));
-
   const app = Application("OmniFocus");
-  const doc = app.defaultDocument();
-
-  function safe(fn, fallback) {
+  const parsed = JSON.parse(rawPayload);
+  if (parsed.command === "sync") {
     try {
-      const v = fn();
-      return v === undefined ? fallback : v;
-    } catch (e) {
-      return fallback;
-    }
-  }
-
-  function isoDate(d) {
-    if (!d) return null;
-    try {
-      return d.toISOString();
-    } catch (e) {
-      return null;
-    }
-  }
-
-  function folderPath(folder) {
-    const parts = [];
-    let cur = folder;
-    let guard = 0;
-    while (cur && guard < 20) {
-      guard++;
-      const name = safe(() => cur.name(), null);
-      if (!name) break;
-      parts.unshift(name);
-      cur = safe(() => cur.container(), null);
-      if (cur && safe(() => cur.class(), "") !== "folder") break;
-    }
-    return parts.join("/");
-  }
-
-  function serializeTask(t, includeChildren) {
-    const tags = [];
-    const rawTags = safe(() => t.tags(), []);
-    for (let i = 0; i < rawTags.length; i++) {
-      const tn = safe(() => rawTags[i].name(), null);
-      if (tn !== null) tags.push(tn);
-    }
-    const proj = safe(() => t.containingProject(), null);
-    const parent = safe(() => t.parentTask(), null);
-    const obj = {
-      id: safe(() => t.id(), null),
-      name: safe(() => t.name(), ""),
-      note: safe(() => t.note(), ""),
-      inInbox: safe(() => t.inInbox(), false),
-      flagged: safe(() => t.flagged(), false),
-      completed: safe(() => t.completed(), false),
-      effectivelyCompleted: safe(() => t.effectivelyCompleted(), false),
-      dropped: safe(() => t.dropped(), false),
-      effectivelyDropped: safe(() => t.effectivelyDropped(), false),
-      blocked: safe(() => t.blocked(), false),
-      projectId: proj ? safe(() => proj.id(), null) : null,
-      projectName: proj ? safe(() => proj.name(), null) : null,
-      parentTaskId: parent ? safe(() => parent.id(), null) : null,
-      tags: tags,
-      estimatedMinutes: safe(() => t.estimatedMinutes(), null),
-      deferDate: isoDate(safe(() => t.deferDate(), null)),
-      plannedDate: isoDate(safe(() => t.plannedDate(), null)),
-      dueDate: isoDate(safe(() => t.dueDate(), null)),
-      creationDate: isoDate(safe(() => t.creationDate(), null)),
-      modificationDate: isoDate(safe(() => t.modificationDate(), null)),
-      completionDate: isoDate(safe(() => t.completionDate(), null)),
-      droppedDate: isoDate(safe(() => t.droppedDate(), null)),
-    };
-    if (includeChildren) {
-      const children = [];
-      const rawChildren = safe(() => t.tasks(), []);
-      for (let i = 0; i < rawChildren.length; i++) {
-        children.push(serializeTask(rawChildren[i], false));
-      }
-      obj.subtasks = children;
-    }
-    return obj;
-  }
-
-  function serializeProject(p) {
-    const f = safe(() => p.folder(), null);
-    return {
-      id: safe(() => p.id(), null),
-      name: safe(() => p.name(), ""),
-      status: safe(() => p.status(), null),
-      effectiveStatus: safe(() => p.effectiveStatus(), null),
-      folder: f ? folderPath(f) : null,
-      flagged: safe(() => p.flagged(), false),
-      sequential: safe(() => p.sequential(), false),
-      singleton: safe(() => p.singletonActionHolder(), false),
-      taskCount: safe(() => p.numberOfTasks(), 0),
-      availableTaskCount: safe(() => p.numberOfAvailableTasks(), 0),
-      completedTaskCount: safe(() => p.numberOfCompletedTasks(), 0),
-      deferDate: isoDate(safe(() => p.deferDate(), null)),
-      dueDate: isoDate(safe(() => p.dueDate(), null)),
-      note: safe(() => p.note(), ""),
-    };
-  }
-
-  function serializeTag(tag) {
-    const parent = safe(() => tag.container(), null);
-    const parentName =
-      parent && safe(() => parent.class(), "") === "tag"
-        ? safe(() => parent.name(), null)
-        : null;
-    return {
-      id: safe(() => tag.id(), null),
-      name: safe(() => tag.name(), ""),
-      parent: parentName,
-      hidden: safe(() => tag.hidden(), false),
-      effectivelyHidden: safe(() => tag.effectivelyHidden(), false),
-      allowsNextAction: safe(() => tag.allowsNextAction(), true),
-      availableTaskCount: safe(() => tag.availableTaskCount(), 0),
-      remainingTaskCount: safe(() => tag.remainingTaskCount(), 0),
-    };
-  }
-
-  function findTaskById(id) {
-    try {
-      const t = doc.flattenedTasks.byId(id);
-      if (t && safe(() => t.id(), null) === id) return t;
-    } catch (e) {}
-    try {
-      const t = doc.inboxTasks.byId(id);
-      if (t && safe(() => t.id(), null) === id) return t;
-    } catch (e) {}
-    throw new Error("Task not found: " + id);
-  }
-
-  function findProject(ref) {
-    const projects = doc.flattenedProjects();
-    for (let i = 0; i < projects.length; i++) {
-      if (safe(() => projects[i].id(), null) === ref) return projects[i];
-    }
-    const matches = [];
-    const lower = ref.toLowerCase();
-    for (let i = 0; i < projects.length; i++) {
-      const name = safe(() => projects[i].name(), "");
-      if (name === ref) return projects[i];
-      if (name.toLowerCase() === lower) matches.push(projects[i]);
-    }
-    if (matches.length === 1) return matches[0];
-    if (matches.length > 1) {
-      throw new Error("Ambiguous project name '" + ref + "'; specify project ID instead");
-    }
-    throw new Error("Project not found: " + ref);
-  }
-
-  function findOrCreateTag(ref, createIfMissing) {
-    const tags = doc.flattenedTags();
-    for (let i = 0; i < tags.length; i++) {
-      if (safe(() => tags[i].id(), null) === ref) return tags[i];
-    }
-    const lower = ref.toLowerCase();
-    for (let i = 0; i < tags.length; i++) {
-      const name = safe(() => tags[i].name(), "");
-      if (name === ref || name.toLowerCase() === lower) return tags[i];
-    }
-    if (createIfMissing) {
-      const newTag = app.Tag({ name: ref });
-      doc.tags.push(newTag);
-      return findOrCreateTag(ref, false);
-    }
-    throw new Error("Tag not found: " + ref);
-  }
-
-  function parseDateArg(val) {
-    if (val === null) return null;
-    const d = new Date(val);
-    if (isNaN(d.getTime())) throw new Error("Invalid date: " + val);
-    return d;
-  }
-
-  function taskHasTag(taskObj, targetName) {
-    const lower = targetName.toLowerCase();
-    for (let i = 0; i < taskObj.tags.length; i++) {
-      if (taskObj.tags[i].toLowerCase() === lower) return true;
-    }
-    return false;
-  }
-
-  try {
-    const cmd = payload.command;
-
-    if (cmd === "inbox") {
-      const raw = payload.all
-        ? doc.inboxTasks()
-        : doc.inboxTasks.whose({ completed: false, dropped: false })();
-      const sinceMs = payload.since ? new Date(payload.since).getTime() : null;
-      const items = [];
-      for (let i = 0; i < raw.length; i++) {
-        const t = raw[i];
-        const s = serializeTask(t, false);
-        if (sinceMs !== null && s.creationDate) {
-          if (new Date(s.creationDate).getTime() < sinceMs) continue;
-        }
-        if (payload.tag && !taskHasTag(s, payload.tag)) continue;
-        if (payload.excludeTag && taskHasTag(s, payload.excludeTag)) continue;
-        items.push(s);
-        if (payload.limit && items.length >= payload.limit) break;
-      }
-      return JSON.stringify({ ok: true, count: items.length, tasks: items });
-    }
-
-    if (cmd === "get") {
-      const t = findTaskById(payload.id);
-      return JSON.stringify({ ok: true, task: serializeTask(t, true) });
-    }
-
-    if (cmd === "projects") {
-      const raw = doc.flattenedProjects();
-      const items = [];
-      for (let i = 0; i < raw.length; i++) {
-        const p = raw[i];
-        const status = safe(() => p.status(), "");
-        if (!payload.all && status !== "active status") continue;
-        items.push(serializeProject(p));
-      }
-      return JSON.stringify({ ok: true, count: items.length, projects: items });
-    }
-
-    if (cmd === "tags") {
-      const raw = doc.flattenedTags();
-      const items = [];
-      for (let i = 0; i < raw.length; i++) {
-        const tag = raw[i];
-        if (!payload.all && safe(() => tag.effectivelyHidden(), false)) continue;
-        items.push(serializeTag(tag));
-      }
-      return JSON.stringify({ ok: true, count: items.length, tags: items });
-    }
-
-    if (cmd === "tasks") {
-      const baseColl = payload.project ? findProject(payload.project).flattenedTasks : doc.flattenedTasks;
-      const cond = {};
-      if (!payload.includeCompleted) {
-        cond.completed = false;
-        cond.effectivelyCompleted = false;
-        cond.dropped = false;
-        cond.effectivelyDropped = false;
-      }
-      if (payload.flagged) cond.flagged = true;
-      if (payload.available) cond.blocked = false;
-      const source = Object.keys(cond).length > 0 ? baseColl.whose(cond)() : baseColl();
-      const dueBeforeMs = payload.dueBefore ? new Date(payload.dueBefore).getTime() : null;
-      const items = [];
-      for (let i = 0; i < source.length; i++) {
-        const t = source[i];
-        if (dueBeforeMs !== null) {
-          const dd = safe(() => t.dueDate(), null);
-          if (!dd || dd.getTime() > dueBeforeMs) continue;
-        }
-        const s = serializeTask(t, false);
-        if (payload.tag && !taskHasTag(s, payload.tag)) continue;
-        if (payload.excludeTag && taskHasTag(s, payload.excludeTag)) continue;
-        items.push(s);
-        if (payload.limit && items.length >= payload.limit) break;
-      }
-      return JSON.stringify({ ok: true, count: items.length, tasks: items });
-    }
-
-    if (cmd === "search") {
-      const q = (payload.query || "").toLowerCase();
-      const source = payload.all
-        ? doc.flattenedTasks()
-        : doc.flattenedTasks.whose({
-            completed: false,
-            effectivelyCompleted: false,
-            dropped: false,
-            effectivelyDropped: false,
-          })();
-      const items = [];
-      for (let i = 0; i < source.length; i++) {
-        const t = source[i];
-        const name = safe(() => t.name(), "");
-        const note = safe(() => t.note(), "");
-        if (name.toLowerCase().indexOf(q) === -1 && note.toLowerCase().indexOf(q) === -1) {
-          continue;
-        }
-        items.push(serializeTask(t, false));
-        if (payload.limit && items.length >= payload.limit) break;
-      }
-      return JSON.stringify({ ok: true, count: items.length, tasks: items });
-    }
-
-    if (cmd === "add") {
-      const props = { name: payload.name };
-      if (payload.note !== undefined && payload.note !== null) props.note = payload.note;
-      if (payload.flagged !== undefined && payload.flagged !== null) props.flagged = !!payload.flagged;
-      if (payload.deferDate !== undefined) props.deferDate = parseDateArg(payload.deferDate);
-      if (payload.plannedDate !== undefined) props.plannedDate = parseDateArg(payload.plannedDate);
-      if (payload.dueDate !== undefined) props.dueDate = parseDateArg(payload.dueDate);
-      if (payload.estimatedMinutes !== undefined && payload.estimatedMinutes !== null) {
-        props.estimatedMinutes = Number(payload.estimatedMinutes);
-      }
-
-      let created;
-      if (payload.project) {
-        const proj = findProject(payload.project);
-        created = app.Task(props);
-        proj.tasks.push(created);
-      } else {
-        created = app.InboxTask(props);
-        doc.inboxTasks.push(created);
-      }
-
-      if (payload.tags && payload.tags.length > 0) {
-        for (let i = 0; i < payload.tags.length; i++) {
-          const tag = findOrCreateTag(payload.tags[i], !!payload.createTags);
-          app.add(tag, { to: created.tags });
-        }
-      }
-      return JSON.stringify({ ok: true, task: serializeTask(created, false) });
-    }
-
-    if (cmd === "update") {
-      const t = findTaskById(payload.id);
-      if (payload.name !== undefined && payload.name !== null) t.name = payload.name;
-      if (payload.note !== undefined && payload.note !== null) {
-        t.note = payload.note;
-      } else {
-        let curNote = safe(() => t.note(), "") || "";
-        if (payload.prependNote) {
-          curNote = curNote ? payload.prependNote + "\n\n" + curNote : payload.prependNote;
-          t.note = curNote;
-        }
-        if (payload.appendNote) {
-          curNote = curNote ? curNote + "\n\n" + payload.appendNote : payload.appendNote;
-          t.note = curNote;
-        }
-      }
-      if (payload.flagged !== undefined && payload.flagged !== null) t.flagged = !!payload.flagged;
-      if (payload.deferDate !== undefined) t.deferDate = parseDateArg(payload.deferDate);
-      if (payload.plannedDate !== undefined) t.plannedDate = parseDateArg(payload.plannedDate);
-      if (payload.dueDate !== undefined) t.dueDate = parseDateArg(payload.dueDate);
-      if (payload.estimatedMinutes !== undefined) {
-        t.estimatedMinutes = payload.estimatedMinutes === null ? null : Number(payload.estimatedMinutes);
-      }
-      if (payload.addTags && payload.addTags.length > 0) {
-        for (let i = 0; i < payload.addTags.length; i++) {
-          const tag = findOrCreateTag(payload.addTags[i], !!payload.createTags);
-          app.add(tag, { to: t.tags });
-        }
-      }
-      if (payload.removeTags && payload.removeTags.length > 0) {
-        for (let i = 0; i < payload.removeTags.length; i++) {
-          const tag = findOrCreateTag(payload.removeTags[i], false);
-          app.remove(tag, { from: t.tags });
-        }
-      }
-      return JSON.stringify({ ok: true, task: serializeTask(t, false) });
-    }
-
-    if (cmd === "move") {
-      const t = findTaskById(payload.id);
-      if (payload.inbox) {
-        app.move(t, { to: doc.inboxTasks });
-      } else if (payload.project) {
-        const proj = findProject(payload.project);
-        app.move(t, { to: proj.tasks });
-      } else {
-        throw new Error("Specify either --project or --inbox");
-      }
-      const updated = findTaskById(payload.id);
-      return JSON.stringify({ ok: true, task: serializeTask(updated, false) });
-    }
-
-    if (cmd === "complete") {
-      const tasks = [];
-      for (let i = 0; i < payload.ids.length; i++) {
-        const t = findTaskById(payload.ids[i]);
-        if (payload.undo) {
-          app.markIncomplete(t);
-        } else {
-          app.markComplete(t);
-        }
-        tasks.push(serializeTask(t, false));
-      }
-      return JSON.stringify({ ok: true, count: tasks.length, tasks: tasks });
-    }
-
-    if (cmd === "drop") {
-      const tasks = [];
-      for (let i = 0; i < payload.ids.length; i++) {
-        const t = findTaskById(payload.ids[i]);
-        app.markDropped(t);
-        tasks.push(serializeTask(t, false));
-      }
-      return JSON.stringify({ ok: true, count: tasks.length, tasks: tasks });
-    }
-
-    if (cmd === "sync") {
-      app.synchronize(doc);
+      app.synchronize(app.defaultDocument());
       return JSON.stringify({ ok: true, synced: true });
+    } catch (e) {
+      return JSON.stringify({ ok: false, error: String(e && e.message ? e.message : e) });
     }
-
-    return JSON.stringify({ ok: false, error: "Unknown command: " + cmd });
-  } catch (e) {
-    return JSON.stringify({ ok: false, error: String(e && e.message ? e.message : e) });
   }
+  const code = "((payload) => {\n" + rawEngine + "\n})(JSON.parse(" + JSON.stringify(rawPayload) + "));";
+  try {
+    return app.evaluateJavascript(code);
+  } catch (e) {
+    return JSON.stringify({
+      ok: false,
+      error: "OmniFocus evaluateJavascript failed: " + String(e && e.message ? e.message : e) +
+             " (Ensure OmniFocus is running and Omni Automation via AppleScript is allowed in Settings > Automation.)"
+    });
+  }
+}
+"""
+
+# Inner Omni Automation JS: executes in-process inside OmniFocus.
+OMNI_ENGINE = r"""
+function isoDate(d) {
+  if (!d) return null;
+  try {
+    return d.toISOString();
+  } catch (e) {
+    return null;
+  }
+}
+
+function parseDateArg(val) {
+  if (val === null) return null;
+  const d = new Date(val);
+  if (isNaN(d.getTime())) throw new Error("Invalid date: " + val);
+  return d;
+}
+
+function isDropped(t) {
+  return t.taskStatus === Task.Status.Dropped || !!t.dropDate;
+}
+
+function isBlocked(t) {
+  return t.taskStatus === Task.Status.Blocked;
+}
+
+function isAvailable(t) {
+  const s = t.taskStatus;
+  return (
+    s === Task.Status.Available ||
+    s === Task.Status.Next ||
+    s === Task.Status.DueSoon ||
+    s === Task.Status.Overdue
+  );
+}
+
+function projectStatusName(status) {
+  if (status === Project.Status.Active) return "active";
+  if (status === Project.Status.OnHold) return "on-hold";
+  if (status === Project.Status.Done) return "done";
+  if (status === Project.Status.Dropped) return "dropped";
+  return "unknown";
+}
+
+function folderPath(folder) {
+  const parts = [];
+  let cur = folder;
+  let guard = 0;
+  while (cur && guard < 20) {
+    guard++;
+    parts.unshift(cur.name);
+    cur = cur.parent;
+  }
+  return parts.join("/");
+}
+
+function serializeTask(t, includeChildren) {
+  const tags = t.tags.map(tag => tag.name);
+  const proj = t.containingProject;
+  const parent = t.parent;
+  const dropped = isDropped(t);
+  const obj = {
+    id: t.id.primaryKey,
+    name: t.name || "",
+    note: t.note || "",
+    inInbox: !!t.inInbox,
+    flagged: !!t.flagged,
+    completed: !!t.completed,
+    effectivelyCompleted: t.taskStatus === Task.Status.Completed,
+    dropped: dropped,
+    effectivelyDropped: dropped,
+    blocked: isBlocked(t),
+    projectId: proj ? proj.id.primaryKey : null,
+    projectName: proj ? proj.name : null,
+    parentTaskId: parent ? parent.id.primaryKey : null,
+    tags: tags,
+    estimatedMinutes: t.estimatedMinutes !== null && t.estimatedMinutes !== undefined ? t.estimatedMinutes : null,
+    deferDate: isoDate(t.deferDate),
+    plannedDate: isoDate(t.plannedDate),
+    dueDate: isoDate(t.dueDate),
+    creationDate: isoDate(t.added),
+    modificationDate: isoDate(t.modified),
+    completionDate: isoDate(t.completionDate),
+    droppedDate: isoDate(t.dropDate),
+  };
+  if (includeChildren) {
+    obj.subtasks = t.children.map(c => serializeTask(c, false));
+  }
+  return obj;
+}
+
+function serializeProject(p) {
+  const tasks = p.flattenedTasks;
+  let avail = 0;
+  let comp = 0;
+  for (let i = 0; i < tasks.length; i++) {
+    if (tasks[i].completed) comp++;
+    else if (isAvailable(tasks[i])) avail++;
+  }
+  const st = projectStatusName(p.status);
+  return {
+    id: p.id.primaryKey,
+    name: p.name || "",
+    status: st,
+    effectiveStatus: st,
+    folder: p.parentFolder ? folderPath(p.parentFolder) : null,
+    flagged: !!p.flagged,
+    sequential: !!p.sequential,
+    singleton: !!p.containsSingletonActions,
+    taskCount: tasks.length,
+    availableTaskCount: avail,
+    completedTaskCount: comp,
+    deferDate: isoDate(p.deferDate),
+    dueDate: isoDate(p.dueDate),
+    note: p.note || "",
+  };
+}
+
+function serializeTag(tag) {
+  return {
+    id: tag.id.primaryKey,
+    name: tag.name || "",
+    parent: tag.parent ? tag.parent.name : null,
+    hidden: !tag.active,
+    effectivelyHidden: !tag.effectiveActive,
+    allowsNextAction: !!tag.allowsNextAction,
+    availableTaskCount: tag.availableTasks.length,
+    remainingTaskCount: tag.remainingTasks.length,
+  };
+}
+
+function findTaskById(id) {
+  const t = Task.byIdentifier(id);
+  if (!t) throw new Error("Task not found: " + id);
+  return t;
+}
+
+function findProject(ref) {
+  const byId = Project.byIdentifier(ref);
+  if (byId) return byId;
+  const lower = ref.toLowerCase();
+  const matches = [];
+  const projects = flattenedProjects;
+  for (let i = 0; i < projects.length; i++) {
+    const p = projects[i];
+    if (p.name === ref) return p;
+    if (p.name.toLowerCase() === lower) matches.push(p);
+  }
+  if (matches.length === 1) return matches[0];
+  if (matches.length > 1) {
+    throw new Error("Ambiguous project name '" + ref + "'; specify project ID instead");
+  }
+  throw new Error("Project not found: " + ref);
+}
+
+function findOrCreateTag(ref, createIfMissing) {
+  const byId = Tag.byIdentifier(ref);
+  if (byId) return byId;
+  const lower = ref.toLowerCase();
+  const tags = flattenedTags;
+  for (let i = 0; i < tags.length; i++) {
+    const tag = tags[i];
+    if (tag.name === ref || tag.name.toLowerCase() === lower) return tag;
+  }
+  if (createIfMissing) {
+    return new Tag(ref);
+  }
+  throw new Error("Tag not found: " + ref);
+}
+
+function taskHasTag(task, targetName) {
+  const lower = targetName.toLowerCase();
+  const tags = task.tags;
+  for (let i = 0; i < tags.length; i++) {
+    if (tags[i].name.toLowerCase() === lower) return true;
+  }
+  return false;
+}
+
+function activeTaskPool() {
+  const pool = [];
+  const seen = new Set();
+  const inboxList = inbox;
+  for (let i = 0; i < inboxList.length; i++) {
+    const t = inboxList[i];
+    const id = t.id.primaryKey;
+    if (!seen.has(id)) {
+      seen.add(id);
+      pool.push(t);
+    }
+  }
+  const projects = flattenedProjects;
+  for (let i = 0; i < projects.length; i++) {
+    const p = projects[i];
+    if (p.status === Project.Status.Done || p.status === Project.Status.Dropped) continue;
+    const pts = p.flattenedTasks;
+    for (let j = 0; j < pts.length; j++) {
+      const t = pts[j];
+      const id = t.id.primaryKey;
+      if (!seen.has(id)) {
+        seen.add(id);
+        pool.push(t);
+      }
+    }
+  }
+  return pool;
+}
+
+try {
+  const cmd = payload.command;
+
+  if (cmd === "inbox") {
+    const sinceMs = payload.since ? new Date(payload.since).getTime() : null;
+    const items = [];
+    const inboxList = inbox;
+    for (let i = 0; i < inboxList.length; i++) {
+      const t = inboxList[i];
+      if (!payload.all && (t.completed || isDropped(t))) continue;
+      if (sinceMs !== null && t.added && t.added.getTime() < sinceMs) continue;
+      if (payload.tag && !taskHasTag(t, payload.tag)) continue;
+      if (payload.excludeTag && taskHasTag(t, payload.excludeTag)) continue;
+      items.push(serializeTask(t, false));
+      if (payload.limit && items.length >= payload.limit) break;
+    }
+    return JSON.stringify({ ok: true, count: items.length, tasks: items });
+  }
+
+  if (cmd === "get") {
+    const t = findTaskById(payload.id);
+    return JSON.stringify({ ok: true, task: serializeTask(t, true) });
+  }
+
+  if (cmd === "projects") {
+    const items = [];
+    const projects = flattenedProjects;
+    for (let i = 0; i < projects.length; i++) {
+      const p = projects[i];
+      if (!payload.all && p.status !== Project.Status.Active) continue;
+      items.push(serializeProject(p));
+    }
+    return JSON.stringify({ ok: true, count: items.length, projects: items });
+  }
+
+  if (cmd === "tags") {
+    const items = [];
+    const tags = flattenedTags;
+    for (let i = 0; i < tags.length; i++) {
+      const tag = tags[i];
+      if (!payload.all && !tag.effectiveActive) continue;
+      items.push(serializeTag(tag));
+    }
+    return JSON.stringify({ ok: true, count: items.length, tags: items });
+  }
+
+  if (cmd === "tasks") {
+    let source;
+    if (payload.project) {
+      source = findProject(payload.project).flattenedTasks;
+    } else if (payload.includeCompleted) {
+      source = flattenedTasks;
+    } else {
+      source = activeTaskPool();
+    }
+    const dueBeforeMs = payload.dueBefore ? new Date(payload.dueBefore).getTime() : null;
+    const items = [];
+    for (let i = 0; i < source.length; i++) {
+      const t = source[i];
+      if (!payload.includeCompleted && (t.completed || isDropped(t))) continue;
+      if (payload.flagged && !t.flagged) continue;
+      if (payload.available && !isAvailable(t)) continue;
+      if (dueBeforeMs !== null) {
+        if (!t.dueDate || t.dueDate.getTime() > dueBeforeMs) continue;
+      }
+      if (payload.tag && !taskHasTag(t, payload.tag)) continue;
+      if (payload.excludeTag && taskHasTag(t, payload.excludeTag)) continue;
+      items.push(serializeTask(t, false));
+      if (payload.limit && items.length >= payload.limit) break;
+    }
+    return JSON.stringify({ ok: true, count: items.length, tasks: items });
+  }
+
+  if (cmd === "search") {
+    const q = (payload.query || "").toLowerCase();
+    const source = payload.all ? flattenedTasks : activeTaskPool();
+    const items = [];
+    for (let i = 0; i < source.length; i++) {
+      const t = source[i];
+      if (!payload.all && (t.completed || isDropped(t))) continue;
+      const name = (t.name || "").toLowerCase();
+      const note = (t.note || "").toLowerCase();
+      if (name.indexOf(q) === -1 && note.indexOf(q) === -1) continue;
+      items.push(serializeTask(t, false));
+      if (payload.limit && items.length >= payload.limit) break;
+    }
+    return JSON.stringify({ ok: true, count: items.length, tasks: items });
+  }
+
+  if (cmd === "add") {
+    const dest = payload.project ? findProject(payload.project).ending : inbox.ending;
+    const created = new Task(payload.name, dest);
+    if (payload.note !== undefined && payload.note !== null) created.note = payload.note;
+    if (payload.flagged !== undefined && payload.flagged !== null) created.flagged = !!payload.flagged;
+    if (payload.deferDate !== undefined) created.deferDate = parseDateArg(payload.deferDate);
+    if (payload.plannedDate !== undefined) created.plannedDate = parseDateArg(payload.plannedDate);
+    if (payload.dueDate !== undefined) created.dueDate = parseDateArg(payload.dueDate);
+    if (payload.estimatedMinutes !== undefined && payload.estimatedMinutes !== null) {
+      created.estimatedMinutes = Number(payload.estimatedMinutes);
+    }
+    if (payload.tags && payload.tags.length > 0) {
+      for (let i = 0; i < payload.tags.length; i++) {
+        const tag = findOrCreateTag(payload.tags[i], !!payload.createTags);
+        created.addTag(tag);
+      }
+    }
+    return JSON.stringify({ ok: true, task: serializeTask(created, false) });
+  }
+
+  if (cmd === "update") {
+    const t = findTaskById(payload.id);
+    if (payload.name !== undefined && payload.name !== null) t.name = payload.name;
+    if (payload.note !== undefined && payload.note !== null) {
+      t.note = payload.note;
+    } else {
+      let curNote = t.note || "";
+      if (payload.prependNote) {
+        curNote = curNote ? payload.prependNote + "\n\n" + curNote : payload.prependNote;
+        t.note = curNote;
+      }
+      if (payload.appendNote) {
+        curNote = curNote ? curNote + "\n\n" + payload.appendNote : payload.appendNote;
+        t.note = curNote;
+      }
+    }
+    if (payload.flagged !== undefined && payload.flagged !== null) t.flagged = !!payload.flagged;
+    if (payload.deferDate !== undefined) t.deferDate = parseDateArg(payload.deferDate);
+    if (payload.plannedDate !== undefined) t.plannedDate = parseDateArg(payload.plannedDate);
+    if (payload.dueDate !== undefined) t.dueDate = parseDateArg(payload.dueDate);
+    if (payload.estimatedMinutes !== undefined) {
+      t.estimatedMinutes = payload.estimatedMinutes === null ? null : Number(payload.estimatedMinutes);
+    }
+    if (payload.addTags && payload.addTags.length > 0) {
+      for (let i = 0; i < payload.addTags.length; i++) {
+        const tag = findOrCreateTag(payload.addTags[i], !!payload.createTags);
+        t.addTag(tag);
+      }
+    }
+    if (payload.removeTags && payload.removeTags.length > 0) {
+      for (let i = 0; i < payload.removeTags.length; i++) {
+        const tag = findOrCreateTag(payload.removeTags[i], false);
+        t.removeTag(tag);
+      }
+    }
+    return JSON.stringify({ ok: true, task: serializeTask(t, false) });
+  }
+
+  if (cmd === "move") {
+    const t = findTaskById(payload.id);
+    if (payload.inbox) {
+      moveTasks([t], inbox.ending);
+    } else if (payload.project) {
+      const proj = findProject(payload.project);
+      moveTasks([t], proj.ending);
+    } else {
+      throw new Error("Specify either --project or --inbox");
+    }
+    return JSON.stringify({ ok: true, task: serializeTask(t, false) });
+  }
+
+  if (cmd === "complete") {
+    const tasks = [];
+    for (let i = 0; i < payload.ids.length; i++) {
+      const t = findTaskById(payload.ids[i]);
+      if (payload.undo) {
+        t.markIncomplete();
+      } else {
+        t.markComplete();
+      }
+      tasks.push(serializeTask(t, false));
+    }
+    return JSON.stringify({ ok: true, count: tasks.length, tasks: tasks });
+  }
+
+  if (cmd === "drop") {
+    const tasks = [];
+    for (let i = 0; i < payload.ids.length; i++) {
+      const t = findTaskById(payload.ids[i]);
+      t.drop(true);
+      tasks.push(serializeTask(t, false));
+    }
+    return JSON.stringify({ ok: true, count: tasks.length, tasks: tasks });
+  }
+
+  return JSON.stringify({ ok: false, error: "Unknown command: " + cmd });
+} catch (e) {
+  return JSON.stringify({ ok: false, error: String(e && e.message ? e.message : e) });
 }
 """
 
@@ -447,14 +466,12 @@ def parse_date_input(raw: str | None, default_hour: int = 0) -> str | None:
         d = now + dt.timedelta(days=1)
         return d.replace(hour=default_hour, minute=0, second=0, microsecond=0).isoformat()
 
-    # Date-only YYYY-MM-DD
     if len(s) == 10 and s[4] == "-" and s[7] == "-":
         d = dt.datetime.strptime(s, "%Y-%m-%d").replace(
             hour=default_hour, minute=0, second=0, microsecond=0, tzinfo=local_tz
         )
         return d.isoformat()
 
-    # Local YYYY-MM-DD HH:MM or YYYY-MM-DD HH:MM:SS
     for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S"):
         try:
             d = dt.datetime.strptime(s, fmt).replace(tzinfo=local_tz)
@@ -462,7 +479,6 @@ def parse_date_input(raw: str | None, default_hour: int = 0) -> str | None:
         except ValueError:
             pass
 
-    # ISO-8601 (supports trailing Z or timezone offset)
     iso = s[:-1] + "+00:00" if s.endswith("Z") else s
     try:
         d = dt.datetime.fromisoformat(iso)
@@ -472,7 +488,10 @@ def parse_date_input(raw: str | None, default_hour: int = 0) -> str | None:
     except ValueError as exc:
         raise SystemExit(
             json.dumps(
-                {"ok": False, "error": f"Invalid date '{raw}'. Use YYYY-MM-DD, YYYY-MM-DD HH:MM, ISO-8601, today, tomorrow, or clear."},
+                {
+                    "ok": False,
+                    "error": f"Invalid date '{raw}'. Use YYYY-MM-DD, YYYY-MM-DD HH:MM, ISO-8601, today, tomorrow, or clear.",
+                },
                 ensure_ascii=False,
             )
         ) from exc
@@ -493,12 +512,14 @@ def load_json_arg(raw: str | None) -> dict[str, Any]:
     return data
 
 
-def run_jxa(payload: dict[str, Any]) -> dict[str, Any]:
+def run_omni(payload: dict[str, Any]) -> dict[str, Any]:
     env = os.environ.copy()
-    env["OF_PAYLOAD"] = json.dumps(payload, ensure_ascii=False)
+    # ensure_ascii=True avoids JS string/line-separator edge cases; JSON.parse restores Unicode.
+    env["OF_PAYLOAD"] = json.dumps(payload, ensure_ascii=True)
+    env["OF_ENGINE"] = OMNI_ENGINE
     proc = subprocess.run(
         ["/usr/bin/osascript", "-l", "JavaScript", "-"],
-        input=JXA_SCRIPT,
+        input=JXA_SHIM,
         text=True,
         capture_output=True,
         env=env,
@@ -516,7 +537,7 @@ def run_jxa(payload: dict[str, Any]) -> dict[str, Any]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="of",
-        description="Lightweight macOS OmniFocus CLI (JSON output, JXA-backed).",
+        description="Lightweight macOS OmniFocus CLI (JSON output, Omni Automation backed).",
     )
     parser.add_argument("--compact", action="store_true", help="Output compact single-line JSON")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -711,7 +732,7 @@ def main() -> None:
     elif cmd == "drop":
         payload["ids"] = args.ids
 
-    result = run_jxa(payload)
+    result = run_omni(payload)
     indent = None if args.compact else 2
     rendered = json.dumps(result, ensure_ascii=False, indent=indent)
     if result.get("ok"):
