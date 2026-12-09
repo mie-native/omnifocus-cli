@@ -1,0 +1,12 @@
+{
+  "name": "omnifocus",
+  "displayName": "OmniFocus",
+  "version": "0.1.0",
+  "repository": "https://github.com/mie-native/omnifocus-cli",
+  "description": "Local OmniFocus CLI (of) integration for reading, triaging, and updating OmniFocus inbox items, projects, tasks, and tags on macOS.",
+  "suggestedPrompts": [
+    "Show active items in my OmniFocus inbox",
+    "Triage my OmniFocus inbox and group items by topic",
+    "List all active OmniFocus projects and tags"
+  ]
+}

@@ -1,0 +1,725 @@
+#!/usr/bin/env python3
+"""Lightweight macOS OmniFocus CLI backed by native JXA (osascript).
+
+Zero third-party dependencies. All payloads are passed via environment JSON to
+avoid shell/JS escaping issues, and all commands output UTF-8 JSON to stdout.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import subprocess
+import sys
+from typing import Any
+
+JXA_SCRIPT = r"""
+ObjC.import("Foundation");
+
+function run() {
+  const env = $.NSProcessInfo.processInfo.environment;
+  const rawPayload = env.objectForKey("OF_PAYLOAD");
+  if (!rawPayload) {
+    return JSON.stringify({ ok: false, error: "Missing OF_PAYLOAD environment variable" });
+  }
+  const payload = JSON.parse(ObjC.unwrap(rawPayload));
+
+  const app = Application("OmniFocus");
+  const doc = app.defaultDocument();
+
+  function safe(fn, fallback) {
+    try {
+      const v = fn();
+      return v === undefined ? fallback : v;
+    } catch (e) {
+      return fallback;
+    }
+  }
+
+  function isoDate(d) {
+    if (!d) return null;
+    try {
+      return d.toISOString();
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function folderPath(folder) {
+    const parts = [];
+    let cur = folder;
+    let guard = 0;
+    while (cur && guard < 20) {
+      guard++;
+      const name = safe(() => cur.name(), null);
+      if (!name) break;
+      parts.unshift(name);
+      cur = safe(() => cur.container(), null);
+      if (cur && safe(() => cur.class(), "") !== "folder") break;
+    }
+    return parts.join("/");
+  }
+
+  function serializeTask(t, includeChildren) {
+    const tags = [];
+    const rawTags = safe(() => t.tags(), []);
+    for (let i = 0; i < rawTags.length; i++) {
+      const tn = safe(() => rawTags[i].name(), null);
+      if (tn !== null) tags.push(tn);
+    }
+    const proj = safe(() => t.containingProject(), null);
+    const parent = safe(() => t.parentTask(), null);
+    const obj = {
+      id: safe(() => t.id(), null),
+      name: safe(() => t.name(), ""),
+      note: safe(() => t.note(), ""),
+      inInbox: safe(() => t.inInbox(), false),
+      flagged: safe(() => t.flagged(), false),
+      completed: safe(() => t.completed(), false),
+      effectivelyCompleted: safe(() => t.effectivelyCompleted(), false),
+      dropped: safe(() => t.dropped(), false),
+      effectivelyDropped: safe(() => t.effectivelyDropped(), false),
+      blocked: safe(() => t.blocked(), false),
+      projectId: proj ? safe(() => proj.id(), null) : null,
+      projectName: proj ? safe(() => proj.name(), null) : null,
+      parentTaskId: parent ? safe(() => parent.id(), null) : null,
+      tags: tags,
+      estimatedMinutes: safe(() => t.estimatedMinutes(), null),
+      deferDate: isoDate(safe(() => t.deferDate(), null)),
+      plannedDate: isoDate(safe(() => t.plannedDate(), null)),
+      dueDate: isoDate(safe(() => t.dueDate(), null)),
+      creationDate: isoDate(safe(() => t.creationDate(), null)),
+      modificationDate: isoDate(safe(() => t.modificationDate(), null)),
+      completionDate: isoDate(safe(() => t.completionDate(), null)),
+      droppedDate: isoDate(safe(() => t.droppedDate(), null)),
+    };
+    if (includeChildren) {
+      const children = [];
+      const rawChildren = safe(() => t.tasks(), []);
+      for (let i = 0; i < rawChildren.length; i++) {
+        children.push(serializeTask(rawChildren[i], false));
+      }
+      obj.subtasks = children;
+    }
+    return obj;
+  }
+
+  function serializeProject(p) {
+    const f = safe(() => p.folder(), null);
+    return {
+      id: safe(() => p.id(), null),
+      name: safe(() => p.name(), ""),
+      status: safe(() => p.status(), null),
+      effectiveStatus: safe(() => p.effectiveStatus(), null),
+      folder: f ? folderPath(f) : null,
+      flagged: safe(() => p.flagged(), false),
+      sequential: safe(() => p.sequential(), false),
+      singleton: safe(() => p.singletonActionHolder(), false),
+      taskCount: safe(() => p.numberOfTasks(), 0),
+      availableTaskCount: safe(() => p.numberOfAvailableTasks(), 0),
+      completedTaskCount: safe(() => p.numberOfCompletedTasks(), 0),
+      deferDate: isoDate(safe(() => p.deferDate(), null)),
+      dueDate: isoDate(safe(() => p.dueDate(), null)),
+      note: safe(() => p.note(), ""),
+    };
+  }
+
+  function serializeTag(tag) {
+    const parent = safe(() => tag.container(), null);
+    const parentName =
+      parent && safe(() => parent.class(), "") === "tag"
+        ? safe(() => parent.name(), null)
+        : null;
+    return {
+      id: safe(() => tag.id(), null),
+      name: safe(() => tag.name(), ""),
+      parent: parentName,
+      hidden: safe(() => tag.hidden(), false),
+      effectivelyHidden: safe(() => tag.effectivelyHidden(), false),
+      allowsNextAction: safe(() => tag.allowsNextAction(), true),
+      availableTaskCount: safe(() => tag.availableTaskCount(), 0),
+      remainingTaskCount: safe(() => tag.remainingTaskCount(), 0),
+    };
+  }
+
+  function findTaskById(id) {
+    try {
+      const t = doc.flattenedTasks.byId(id);
+      if (t && safe(() => t.id(), null) === id) return t;
+    } catch (e) {}
+    try {
+      const t = doc.inboxTasks.byId(id);
+      if (t && safe(() => t.id(), null) === id) return t;
+    } catch (e) {}
+    throw new Error("Task not found: " + id);
+  }
+
+  function findProject(ref) {
+    const projects = doc.flattenedProjects();
+    for (let i = 0; i < projects.length; i++) {
+      if (safe(() => projects[i].id(), null) === ref) return projects[i];
+    }
+    const matches = [];
+    const lower = ref.toLowerCase();
+    for (let i = 0; i < projects.length; i++) {
+      const name = safe(() => projects[i].name(), "");
+      if (name === ref) return projects[i];
+      if (name.toLowerCase() === lower) matches.push(projects[i]);
+    }
+    if (matches.length === 1) return matches[0];
+    if (matches.length > 1) {
+      throw new Error("Ambiguous project name '" + ref + "'; specify project ID instead");
+    }
+    throw new Error("Project not found: " + ref);
+  }
+
+  function findOrCreateTag(ref, createIfMissing) {
+    const tags = doc.flattenedTags();
+    for (let i = 0; i < tags.length; i++) {
+      if (safe(() => tags[i].id(), null) === ref) return tags[i];
+    }
+    const lower = ref.toLowerCase();
+    for (let i = 0; i < tags.length; i++) {
+      const name = safe(() => tags[i].name(), "");
+      if (name === ref || name.toLowerCase() === lower) return tags[i];
+    }
+    if (createIfMissing) {
+      const newTag = app.Tag({ name: ref });
+      doc.tags.push(newTag);
+      return findOrCreateTag(ref, false);
+    }
+    throw new Error("Tag not found: " + ref);
+  }
+
+  function parseDateArg(val) {
+    if (val === null) return null;
+    const d = new Date(val);
+    if (isNaN(d.getTime())) throw new Error("Invalid date: " + val);
+    return d;
+  }
+
+  function taskHasTag(taskObj, targetName) {
+    const lower = targetName.toLowerCase();
+    for (let i = 0; i < taskObj.tags.length; i++) {
+      if (taskObj.tags[i].toLowerCase() === lower) return true;
+    }
+    return false;
+  }
+
+  try {
+    const cmd = payload.command;
+
+    if (cmd === "inbox") {
+      const raw = payload.all
+        ? doc.inboxTasks()
+        : doc.inboxTasks.whose({ completed: false, dropped: false })();
+      const sinceMs = payload.since ? new Date(payload.since).getTime() : null;
+      const items = [];
+      for (let i = 0; i < raw.length; i++) {
+        const t = raw[i];
+        const s = serializeTask(t, false);
+        if (sinceMs !== null && s.creationDate) {
+          if (new Date(s.creationDate).getTime() < sinceMs) continue;
+        }
+        if (payload.tag && !taskHasTag(s, payload.tag)) continue;
+        if (payload.excludeTag && taskHasTag(s, payload.excludeTag)) continue;
+        items.push(s);
+        if (payload.limit && items.length >= payload.limit) break;
+      }
+      return JSON.stringify({ ok: true, count: items.length, tasks: items });
+    }
+
+    if (cmd === "get") {
+      const t = findTaskById(payload.id);
+      return JSON.stringify({ ok: true, task: serializeTask(t, true) });
+    }
+
+    if (cmd === "projects") {
+      const raw = doc.flattenedProjects();
+      const items = [];
+      for (let i = 0; i < raw.length; i++) {
+        const p = raw[i];
+        const status = safe(() => p.status(), "");
+        if (!payload.all && status !== "active status") continue;
+        items.push(serializeProject(p));
+      }
+      return JSON.stringify({ ok: true, count: items.length, projects: items });
+    }
+
+    if (cmd === "tags") {
+      const raw = doc.flattenedTags();
+      const items = [];
+      for (let i = 0; i < raw.length; i++) {
+        const tag = raw[i];
+        if (!payload.all && safe(() => tag.effectivelyHidden(), false)) continue;
+        items.push(serializeTag(tag));
+      }
+      return JSON.stringify({ ok: true, count: items.length, tags: items });
+    }
+
+    if (cmd === "tasks") {
+      const baseColl = payload.project ? findProject(payload.project).flattenedTasks : doc.flattenedTasks;
+      const cond = {};
+      if (!payload.includeCompleted) {
+        cond.completed = false;
+        cond.effectivelyCompleted = false;
+        cond.dropped = false;
+        cond.effectivelyDropped = false;
+      }
+      if (payload.flagged) cond.flagged = true;
+      if (payload.available) cond.blocked = false;
+      const source = Object.keys(cond).length > 0 ? baseColl.whose(cond)() : baseColl();
+      const dueBeforeMs = payload.dueBefore ? new Date(payload.dueBefore).getTime() : null;
+      const items = [];
+      for (let i = 0; i < source.length; i++) {
+        const t = source[i];
+        if (dueBeforeMs !== null) {
+          const dd = safe(() => t.dueDate(), null);
+          if (!dd || dd.getTime() > dueBeforeMs) continue;
+        }
+        const s = serializeTask(t, false);
+        if (payload.tag && !taskHasTag(s, payload.tag)) continue;
+        if (payload.excludeTag && taskHasTag(s, payload.excludeTag)) continue;
+        items.push(s);
+        if (payload.limit && items.length >= payload.limit) break;
+      }
+      return JSON.stringify({ ok: true, count: items.length, tasks: items });
+    }
+
+    if (cmd === "search") {
+      const q = (payload.query || "").toLowerCase();
+      const source = payload.all
+        ? doc.flattenedTasks()
+        : doc.flattenedTasks.whose({
+            completed: false,
+            effectivelyCompleted: false,
+            dropped: false,
+            effectivelyDropped: false,
+          })();
+      const items = [];
+      for (let i = 0; i < source.length; i++) {
+        const t = source[i];
+        const name = safe(() => t.name(), "");
+        const note = safe(() => t.note(), "");
+        if (name.toLowerCase().indexOf(q) === -1 && note.toLowerCase().indexOf(q) === -1) {
+          continue;
+        }
+        items.push(serializeTask(t, false));
+        if (payload.limit && items.length >= payload.limit) break;
+      }
+      return JSON.stringify({ ok: true, count: items.length, tasks: items });
+    }
+
+    if (cmd === "add") {
+      const props = { name: payload.name };
+      if (payload.note !== undefined && payload.note !== null) props.note = payload.note;
+      if (payload.flagged !== undefined && payload.flagged !== null) props.flagged = !!payload.flagged;
+      if (payload.deferDate !== undefined) props.deferDate = parseDateArg(payload.deferDate);
+      if (payload.plannedDate !== undefined) props.plannedDate = parseDateArg(payload.plannedDate);
+      if (payload.dueDate !== undefined) props.dueDate = parseDateArg(payload.dueDate);
+      if (payload.estimatedMinutes !== undefined && payload.estimatedMinutes !== null) {
+        props.estimatedMinutes = Number(payload.estimatedMinutes);
+      }
+
+      let created;
+      if (payload.project) {
+        const proj = findProject(payload.project);
+        created = app.Task(props);
+        proj.tasks.push(created);
+      } else {
+        created = app.InboxTask(props);
+        doc.inboxTasks.push(created);
+      }
+
+      if (payload.tags && payload.tags.length > 0) {
+        for (let i = 0; i < payload.tags.length; i++) {
+          const tag = findOrCreateTag(payload.tags[i], !!payload.createTags);
+          app.add(tag, { to: created.tags });
+        }
+      }
+      return JSON.stringify({ ok: true, task: serializeTask(created, false) });
+    }
+
+    if (cmd === "update") {
+      const t = findTaskById(payload.id);
+      if (payload.name !== undefined && payload.name !== null) t.name = payload.name;
+      if (payload.note !== undefined && payload.note !== null) {
+        t.note = payload.note;
+      } else {
+        let curNote = safe(() => t.note(), "") || "";
+        if (payload.prependNote) {
+          curNote = curNote ? payload.prependNote + "\n\n" + curNote : payload.prependNote;
+          t.note = curNote;
+        }
+        if (payload.appendNote) {
+          curNote = curNote ? curNote + "\n\n" + payload.appendNote : payload.appendNote;
+          t.note = curNote;
+        }
+      }
+      if (payload.flagged !== undefined && payload.flagged !== null) t.flagged = !!payload.flagged;
+      if (payload.deferDate !== undefined) t.deferDate = parseDateArg(payload.deferDate);
+      if (payload.plannedDate !== undefined) t.plannedDate = parseDateArg(payload.plannedDate);
+      if (payload.dueDate !== undefined) t.dueDate = parseDateArg(payload.dueDate);
+      if (payload.estimatedMinutes !== undefined) {
+        t.estimatedMinutes = payload.estimatedMinutes === null ? null : Number(payload.estimatedMinutes);
+      }
+      if (payload.addTags && payload.addTags.length > 0) {
+        for (let i = 0; i < payload.addTags.length; i++) {
+          const tag = findOrCreateTag(payload.addTags[i], !!payload.createTags);
+          app.add(tag, { to: t.tags });
+        }
+      }
+      if (payload.removeTags && payload.removeTags.length > 0) {
+        for (let i = 0; i < payload.removeTags.length; i++) {
+          const tag = findOrCreateTag(payload.removeTags[i], false);
+          app.remove(tag, { from: t.tags });
+        }
+      }
+      return JSON.stringify({ ok: true, task: serializeTask(t, false) });
+    }
+
+    if (cmd === "move") {
+      const t = findTaskById(payload.id);
+      if (payload.inbox) {
+        app.move(t, { to: doc.inboxTasks });
+      } else if (payload.project) {
+        const proj = findProject(payload.project);
+        app.move(t, { to: proj.tasks });
+      } else {
+        throw new Error("Specify either --project or --inbox");
+      }
+      const updated = findTaskById(payload.id);
+      return JSON.stringify({ ok: true, task: serializeTask(updated, false) });
+    }
+
+    if (cmd === "complete") {
+      const tasks = [];
+      for (let i = 0; i < payload.ids.length; i++) {
+        const t = findTaskById(payload.ids[i]);
+        if (payload.undo) {
+          app.markIncomplete(t);
+        } else {
+          app.markComplete(t);
+        }
+        tasks.push(serializeTask(t, false));
+      }
+      return JSON.stringify({ ok: true, count: tasks.length, tasks: tasks });
+    }
+
+    if (cmd === "drop") {
+      const tasks = [];
+      for (let i = 0; i < payload.ids.length; i++) {
+        const t = findTaskById(payload.ids[i]);
+        app.markDropped(t);
+        tasks.push(serializeTask(t, false));
+      }
+      return JSON.stringify({ ok: true, count: tasks.length, tasks: tasks });
+    }
+
+    if (cmd === "sync") {
+      app.synchronize(doc);
+      return JSON.stringify({ ok: true, synced: true });
+    }
+
+    return JSON.stringify({ ok: false, error: "Unknown command: " + cmd });
+  } catch (e) {
+    return JSON.stringify({ ok: false, error: String(e && e.message ? e.message : e) });
+  }
+}
+"""
+
+
+def parse_date_input(raw: str | None, default_hour: int = 0) -> str | None:
+    if raw is None:
+        return None
+    s = raw.strip()
+    if s.lower() in ("", "none", "null", "clear"):
+        return None
+
+    local_tz = dt.datetime.now().astimezone().tzinfo
+    now = dt.datetime.now(local_tz)
+    low = s.lower()
+    if low == "today":
+        return now.replace(hour=default_hour, minute=0, second=0, microsecond=0).isoformat()
+    if low == "tomorrow":
+        d = now + dt.timedelta(days=1)
+        return d.replace(hour=default_hour, minute=0, second=0, microsecond=0).isoformat()
+
+    # Date-only YYYY-MM-DD
+    if len(s) == 10 and s[4] == "-" and s[7] == "-":
+        d = dt.datetime.strptime(s, "%Y-%m-%d").replace(
+            hour=default_hour, minute=0, second=0, microsecond=0, tzinfo=local_tz
+        )
+        return d.isoformat()
+
+    # Local YYYY-MM-DD HH:MM or YYYY-MM-DD HH:MM:SS
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S"):
+        try:
+            d = dt.datetime.strptime(s, fmt).replace(tzinfo=local_tz)
+            return d.isoformat()
+        except ValueError:
+            pass
+
+    # ISO-8601 (supports trailing Z or timezone offset)
+    iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+    try:
+        d = dt.datetime.fromisoformat(iso)
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=local_tz)
+        return d.isoformat()
+    except ValueError as exc:
+        raise SystemExit(
+            json.dumps(
+                {"ok": False, "error": f"Invalid date '{raw}'. Use YYYY-MM-DD, YYYY-MM-DD HH:MM, ISO-8601, today, tomorrow, or clear."},
+                ensure_ascii=False,
+            )
+        ) from exc
+
+
+def load_json_arg(raw: str | None) -> dict[str, Any]:
+    if not raw:
+        return {}
+    text = sys.stdin.read() if raw == "-" else raw
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        print(json.dumps({"ok": False, "error": f"Invalid JSON input: {exc}"}, ensure_ascii=False), file=sys.stderr)
+        sys.exit(2)
+    if not isinstance(data, dict):
+        print(json.dumps({"ok": False, "error": "JSON input must be an object"}, ensure_ascii=False), file=sys.stderr)
+        sys.exit(2)
+    return data
+
+
+def run_jxa(payload: dict[str, Any]) -> dict[str, Any]:
+    env = os.environ.copy()
+    env["OF_PAYLOAD"] = json.dumps(payload, ensure_ascii=False)
+    proc = subprocess.run(
+        ["/usr/bin/osascript", "-l", "JavaScript", "-"],
+        input=JXA_SCRIPT,
+        text=True,
+        capture_output=True,
+        env=env,
+    )
+    out = (proc.stdout or "").strip()
+    err = (proc.stderr or "").strip()
+    if proc.returncode != 0:
+        return {"ok": False, "error": err or out or f"osascript exited with code {proc.returncode}"}
+    try:
+        return json.loads(out)
+    except json.JSONDecodeError:
+        return {"ok": False, "error": f"Unexpected output from OmniFocus: {out or err}"}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="of",
+        description="Lightweight macOS OmniFocus CLI (JSON output, JXA-backed).",
+    )
+    parser.add_argument("--compact", action="store_true", help="Output compact single-line JSON")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_inbox = sub.add_parser("inbox", help="List inbox tasks (active by default)")
+    p_inbox.add_argument("--all", action="store_true", help="Include completed and dropped tasks")
+    p_inbox.add_argument("--limit", type=int, help="Maximum number of tasks to return")
+    p_inbox.add_argument("--since", help="Only tasks created on or after this date")
+    p_inbox.add_argument("--tag", help="Only tasks with this tag")
+    p_inbox.add_argument("--exclude-tag", help="Exclude tasks with this tag")
+
+    p_get = sub.add_parser("get", help="Get full details of a single task by ID")
+    p_get.add_argument("id", help="OmniFocus task ID")
+
+    p_proj = sub.add_parser("projects", help="List projects (active by default)")
+    p_proj.add_argument("--all", action="store_true", help="Include done, dropped, and on-hold projects")
+
+    p_tags = sub.add_parser("tags", help="List tags (visible by default)")
+    p_tags.add_argument("--all", action="store_true", help="Include hidden tags")
+
+    p_tasks = sub.add_parser("tasks", help="Query tasks across projects")
+    p_tasks.add_argument("--project", help="Filter by project ID or name")
+    p_tasks.add_argument("--tag", help="Filter by tag name")
+    p_tasks.add_argument("--exclude-tag", help="Exclude tasks with this tag")
+    p_tasks.add_argument("--flagged", action="store_true", help="Only flagged tasks")
+    p_tasks.add_argument("--available", action="store_true", help="Only unblocked/available tasks")
+    p_tasks.add_argument("--due-before", help="Only tasks due on or before this date")
+    p_tasks.add_argument("--include-completed", action="store_true", help="Include completed and dropped tasks")
+    p_tasks.add_argument("--limit", type=int, help="Maximum number of tasks to return")
+
+    p_search = sub.add_parser("search", help="Search tasks by name or note")
+    p_search.add_argument("query", help="Case-insensitive search query")
+    p_search.add_argument("--all", action="store_true", help="Include completed and dropped tasks")
+    p_search.add_argument("--limit", type=int, help="Maximum number of tasks to return")
+
+    p_add = sub.add_parser("add", help="Create a new task (defaults to Inbox)")
+    p_add.add_argument("name", nargs="?", help="Task title (or pass via --json)")
+    p_add.add_argument("--project", help="Target project ID or name")
+    p_add.add_argument("--note", help="Task note")
+    p_add.add_argument("--flagged", action="store_true", help="Mark task as flagged")
+    p_add.add_argument("--defer", help="Defer date (YYYY-MM-DD, ISO-8601, today, tomorrow)")
+    p_add.add_argument("--planned", help="Planned date (OmniFocus 4.7+)")
+    p_add.add_argument("--due", help="Due date (date-only defaults to 17:00 local)")
+    p_add.add_argument("--est", type=int, help="Estimated minutes")
+    p_add.add_argument("--tag", action="append", default=[], help="Tag to attach (repeatable)")
+    p_add.add_argument("--create-tags", action="store_true", help="Create tags if they do not exist")
+    p_add.add_argument("--json", help="JSON payload string, or '-' to read JSON from stdin")
+
+    p_upd = sub.add_parser("update", help="Update an existing task")
+    p_upd.add_argument("id", help="OmniFocus task ID")
+    p_upd.add_argument("--name", help="New task title")
+    p_upd.add_argument("--note", help="Replace note completely")
+    p_upd.add_argument("--append-note", help="Append text to existing note")
+    p_upd.add_argument("--prepend-note", help="Prepend text to existing note")
+    flag_grp = p_upd.add_mutually_exclusive_group()
+    flag_grp.add_argument("--flagged", action="store_true", help="Set flagged=true")
+    flag_grp.add_argument("--unflagged", action="store_true", help="Set flagged=false")
+    p_upd.add_argument("--defer", help="Set defer date (or 'clear' to remove)")
+    p_upd.add_argument("--planned", help="Set planned date (or 'clear' to remove)")
+    p_upd.add_argument("--due", help="Set due date (or 'clear' to remove)")
+    p_upd.add_argument("--est", help="Set estimated minutes (or 'clear' to remove)")
+    p_upd.add_argument("--add-tag", action="append", default=[], help="Tag to add (repeatable)")
+    p_upd.add_argument("--remove-tag", action="append", default=[], help="Tag to remove (repeatable)")
+    p_upd.add_argument("--create-tags", action="store_true", help="Create tags if they do not exist")
+    p_upd.add_argument("--json", help="JSON payload string, or '-' to read JSON from stdin")
+
+    p_move = sub.add_parser("move", help="Move a task to a project or back to Inbox")
+    p_move.add_argument("id", help="OmniFocus task ID")
+    mv_grp = p_move.add_mutually_exclusive_group(required=True)
+    mv_grp.add_argument("--project", help="Target project ID or name")
+    mv_grp.add_argument("--inbox", action="store_true", help="Move task back to Inbox")
+
+    p_comp = sub.add_parser("complete", help="Mark one or more tasks complete")
+    p_comp.add_argument("ids", nargs="+", help="One or more task IDs")
+    p_comp.add_argument("--undo", action="store_true", help="Mark incomplete instead")
+
+    p_drop = sub.add_parser("drop", help="Mark one or more tasks dropped")
+    p_drop.add_argument("ids", nargs="+", help="One or more task IDs")
+
+    sub.add_parser("sync", help="Trigger OmniFocus synchronization")
+    return parser
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+    cmd = args.command
+    payload: dict[str, Any] = {"command": cmd}
+
+    if cmd == "inbox":
+        payload.update(
+            {
+                "all": args.all,
+                "limit": args.limit,
+                "since": parse_date_input(args.since, 0) if args.since else None,
+                "tag": args.tag,
+                "excludeTag": args.exclude_tag,
+            }
+        )
+    elif cmd == "get":
+        payload["id"] = args.id
+    elif cmd == "projects":
+        payload["all"] = args.all
+    elif cmd == "tags":
+        payload["all"] = args.all
+    elif cmd == "tasks":
+        payload.update(
+            {
+                "project": args.project,
+                "tag": args.tag,
+                "excludeTag": args.exclude_tag,
+                "flagged": args.flagged,
+                "available": args.available,
+                "dueBefore": parse_date_input(args.due_before, 23) if args.due_before else None,
+                "includeCompleted": args.include_completed,
+                "limit": args.limit,
+            }
+        )
+    elif cmd == "search":
+        payload.update({"query": args.query, "all": args.all, "limit": args.limit})
+    elif cmd == "add":
+        j = load_json_arg(args.json)
+        name = args.name if args.name is not None else j.get("name")
+        if not name:
+            print(json.dumps({"ok": False, "error": "Task name is required (positional or via --json)"}, ensure_ascii=False), file=sys.stderr)
+            sys.exit(2)
+        payload["name"] = name
+        if args.project is not None or "project" in j:
+            payload["project"] = args.project if args.project is not None else j.get("project")
+        if args.note is not None or "note" in j:
+            payload["note"] = args.note if args.note is not None else j.get("note")
+        if args.flagged or "flagged" in j:
+            payload["flagged"] = True if args.flagged else bool(j.get("flagged"))
+        if args.defer is not None or "deferDate" in j or "defer" in j:
+            raw = args.defer if args.defer is not None else j.get("deferDate", j.get("defer"))
+            payload["deferDate"] = parse_date_input(raw, 0) if raw is not None else None
+        if args.planned is not None or "plannedDate" in j or "planned" in j:
+            raw = args.planned if args.planned is not None else j.get("plannedDate", j.get("planned"))
+            payload["plannedDate"] = parse_date_input(raw, 0) if raw is not None else None
+        if args.due is not None or "dueDate" in j or "due" in j:
+            raw = args.due if args.due is not None else j.get("dueDate", j.get("due"))
+            payload["dueDate"] = parse_date_input(raw, 17) if raw is not None else None
+        if args.est is not None or "estimatedMinutes" in j or "est" in j:
+            payload["estimatedMinutes"] = args.est if args.est is not None else j.get("estimatedMinutes", j.get("est"))
+        tags = list(j.get("tags", [])) + list(args.tag)
+        if tags:
+            payload["tags"] = tags
+        payload["createTags"] = bool(args.create_tags or j.get("createTags", False))
+    elif cmd == "update":
+        j = load_json_arg(args.json)
+        payload["id"] = args.id
+        if args.name is not None or "name" in j:
+            payload["name"] = args.name if args.name is not None else j.get("name")
+        if args.note is not None or "note" in j:
+            payload["note"] = args.note if args.note is not None else j.get("note")
+        if args.append_note is not None or "appendNote" in j:
+            payload["appendNote"] = args.append_note if args.append_note is not None else j.get("appendNote")
+        if args.prepend_note is not None or "prependNote" in j:
+            payload["prependNote"] = args.prepend_note if args.prepend_note is not None else j.get("prependNote")
+        if args.flagged:
+            payload["flagged"] = True
+        elif args.unflagged:
+            payload["flagged"] = False
+        elif "flagged" in j:
+            payload["flagged"] = bool(j["flagged"])
+        if args.defer is not None or "deferDate" in j or "defer" in j:
+            raw = args.defer if args.defer is not None else j.get("deferDate", j.get("defer"))
+            payload["deferDate"] = parse_date_input(raw, 0) if raw is not None else None
+        if args.planned is not None or "plannedDate" in j or "planned" in j:
+            raw = args.planned if args.planned is not None else j.get("plannedDate", j.get("planned"))
+            payload["plannedDate"] = parse_date_input(raw, 0) if raw is not None else None
+        if args.due is not None or "dueDate" in j or "due" in j:
+            raw = args.due if args.due is not None else j.get("dueDate", j.get("due"))
+            payload["dueDate"] = parse_date_input(raw, 17) if raw is not None else None
+        if args.est is not None or "estimatedMinutes" in j or "est" in j:
+            raw = args.est if args.est is not None else j.get("estimatedMinutes", j.get("est"))
+            payload["estimatedMinutes"] = None if str(raw).lower() in ("none", "null", "clear", "") else int(raw)
+        add_tags = list(j.get("addTags", [])) + list(args.add_tag)
+        rem_tags = list(j.get("removeTags", [])) + list(args.remove_tag)
+        if add_tags:
+            payload["addTags"] = add_tags
+        if rem_tags:
+            payload["removeTags"] = rem_tags
+        payload["createTags"] = bool(args.create_tags or j.get("createTags", False))
+    elif cmd == "move":
+        payload["id"] = args.id
+        payload["project"] = args.project
+        payload["inbox"] = args.inbox
+    elif cmd == "complete":
+        payload["ids"] = args.ids
+        payload["undo"] = args.undo
+    elif cmd == "drop":
+        payload["ids"] = args.ids
+
+    result = run_jxa(payload)
+    indent = None if args.compact else 2
+    rendered = json.dumps(result, ensure_ascii=False, indent=indent)
+    if result.get("ok"):
+        print(rendered)
+    else:
+        print(rendered, file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
