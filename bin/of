@@ -617,7 +617,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_drop = sub.add_parser("drop", help="Mark one or more tasks dropped")
     p_drop.add_argument("ids", nargs="+", help="One or more task IDs")
 
-    sub.add_parser("sync", help="Trigger OmniFocus synchronization")
+    p_sync = sub.add_parser("sync", help="Trigger OmniFocus synchronization")
+    p_sync.add_argument("--wait", type=float, default=0.0, help="Seconds to wait after triggering sync (e.g. --wait 3)")
     return parser
 
 
@@ -733,6 +734,10 @@ def main() -> None:
         payload["ids"] = args.ids
 
     result = run_omni(payload)
+    if cmd == "sync" and result.get("ok") and getattr(args, "wait", 0.0) > 0:
+        import time
+        time.sleep(args.wait)
+        result["waitedSeconds"] = args.wait
     indent = None if args.compact else 2
     rendered = json.dumps(result, ensure_ascii=False, indent=indent)
     if result.get("ok"):
