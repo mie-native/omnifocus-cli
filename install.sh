@@ -6,9 +6,9 @@ BIN_DIR="${HOME}/.local/bin"
 PLUGIN_DIR="${HOME}/.gemini/config/plugins/omnifocus"
 
 mkdir -p "${BIN_DIR}"
-cp "${SCRIPT_DIR}/bin/of" "${BIN_DIR}/of"
-chmod +x "${BIN_DIR}/of"
-echo "Installed CLI: ${BIN_DIR}/of"
+ln -sfn "${SCRIPT_DIR}/bin/of" "${BIN_DIR}/of"
+chmod +x "${SCRIPT_DIR}/bin/of"
+echo "Linked CLI: ${BIN_DIR}/of -> ${SCRIPT_DIR}/bin/of"
 
 if [[ "${1:-}" == "--with-plugin" ]]; then
   mkdir -p "${PLUGIN_DIR}/skills/omnifocus"

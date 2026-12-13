@@ -69,6 +69,26 @@ function parseDateArg(val) {
   return d;
 }
 
+function applyRepeat(t, payload) {
+  if (payload.repeat === undefined) return;
+  if (payload.repeat === null) { t.repetitionRule = null; return; }
+  const fromCompletion = payload.repeatFrom !== "schedule";
+  const anchorName = payload.repeatAnchor || "due";
+  let rule;
+  try {
+    const anchorKey = anchorName === "defer" ? Task.AnchorDateKey.DeferDate
+      : anchorName === "planned" ? Task.AnchorDateKey.PlannedDate
+      : Task.AnchorDateKey.DueDate;
+    const sched = fromCompletion ? Task.RepetitionScheduleType.FromCompletion
+      : Task.RepetitionScheduleType.Regularly;
+    rule = new Task.RepetitionRule(payload.repeat, null, sched, anchorKey, true);
+  } catch (e1) {
+    const method = fromCompletion ? Task.RepetitionMethod.DueAfterCompletion : Task.RepetitionMethod.Fixed;
+    rule = new Task.RepetitionRule(payload.repeat, method);
+  }
+  t.repetitionRule = rule;
+}
+
 function isDropped(t) {
   return t.taskStatus === Task.Status.Dropped || !!t.dropDate;
 }
@@ -107,11 +127,54 @@ function folderPath(folder) {
   return parts.join("/");
 }
 
+function serializeRepeatInfo(t) {
+  const rule = t.repetitionRule;
+  if (!rule) {
+    return { repeat: null, repeatFrom: null, repeatAnchor: null };
+  }
+  let repeatFrom = null;
+  let repeatAnchor = null;
+  try {
+    if (rule.scheduleType === Task.RepetitionScheduleType.Regularly) {
+      repeatFrom = "schedule";
+    } else if (rule.scheduleType === Task.RepetitionScheduleType.FromCompletion) {
+      repeatFrom = "completion";
+    }
+  } catch (e1) {}
+  if (!repeatFrom) {
+    try {
+      if (rule.method === Task.RepetitionMethod.Fixed) {
+        repeatFrom = "schedule";
+      } else if (rule.method === Task.RepetitionMethod.DueAfterCompletion || rule.method === Task.RepetitionMethod.DeferUntilDate) {
+        repeatFrom = "completion";
+      }
+    } catch (e2) {}
+  }
+  try {
+    if (rule.anchorDateKey === Task.AnchorDateKey.DueDate) repeatAnchor = "due";
+    else if (rule.anchorDateKey === Task.AnchorDateKey.DeferDate) repeatAnchor = "defer";
+    else if (rule.anchorDateKey === Task.AnchorDateKey.PlannedDate) repeatAnchor = "planned";
+  } catch (e3) {}
+  return {
+    repeat: String(rule.ruleString),
+    repeatFrom: repeatFrom,
+    repeatAnchor: repeatAnchor,
+  };
+}
+
+function blockedReasonFor(t, blocked) {
+  if (!blocked) return null;
+  if (t.deferDate && t.deferDate.getTime() > Date.now()) return "deferred";
+  return "dependency";
+}
+
 function serializeTask(t, includeChildren) {
   const tags = t.tags.map(tag => tag.name);
   const proj = t.containingProject;
   const parent = t.parent;
   const dropped = isDropped(t);
+  const blocked = isBlocked(t);
+  const rep = serializeRepeatInfo(t);
   const obj = {
     id: t.id.primaryKey,
     name: t.name || "",
@@ -122,7 +185,8 @@ function serializeTask(t, includeChildren) {
     effectivelyCompleted: t.taskStatus === Task.Status.Completed,
     dropped: dropped,
     effectivelyDropped: dropped,
-    blocked: isBlocked(t),
+    blocked: blocked,
+    blockedReason: blockedReasonFor(t, blocked),
     projectId: proj ? proj.id.primaryKey : null,
     projectName: proj ? proj.name : null,
     parentTaskId: parent ? parent.id.primaryKey : null,
@@ -135,6 +199,9 @@ function serializeTask(t, includeChildren) {
     modificationDate: isoDate(t.modified),
     completionDate: isoDate(t.completionDate),
     droppedDate: isoDate(t.dropDate),
+    repeat: rep.repeat,
+    repeatFrom: rep.repeatFrom,
+    repeatAnchor: rep.repeatAnchor,
   };
   if (includeChildren) {
     obj.subtasks = t.children.map(c => serializeTask(c, false));
@@ -315,21 +382,45 @@ try {
       source = activeTaskPool();
     }
     const dueBeforeMs = payload.dueBefore ? new Date(payload.dueBefore).getTime() : null;
+    const plannedBeforeMs = payload.plannedBefore ? new Date(payload.plannedBefore).getTime() : null;
+    const todayEndMs = payload.todayEnd ? new Date(payload.todayEnd).getTime() : null;
     const items = [];
     for (let i = 0; i < source.length; i++) {
       const t = source[i];
       if (!payload.includeCompleted && (t.completed || isDropped(t))) continue;
       if (payload.flagged && !t.flagged) continue;
       if (payload.available && !isAvailable(t)) continue;
+      if (todayEndMs !== null) {
+        const dueHit = t.dueDate && t.dueDate.getTime() <= todayEndMs;
+        const planHit = t.plannedDate && t.plannedDate.getTime() <= todayEndMs;
+        if (!dueHit && !planHit) continue;
+      }
       if (dueBeforeMs !== null) {
         if (!t.dueDate || t.dueDate.getTime() > dueBeforeMs) continue;
+      }
+      if (plannedBeforeMs !== null) {
+        if (!t.plannedDate || t.plannedDate.getTime() > plannedBeforeMs) continue;
       }
       if (payload.tag && !taskHasTag(t, payload.tag)) continue;
       if (payload.excludeTag && taskHasTag(t, payload.excludeTag)) continue;
       items.push(serializeTask(t, false));
-      if (payload.limit && items.length >= payload.limit) break;
     }
-    return JSON.stringify({ ok: true, count: items.length, tasks: items });
+    if (payload.sort) {
+      const keyMap = { planned: "plannedDate", due: "dueDate", defer: "deferDate" };
+      const key = keyMap[payload.sort];
+      if (key) {
+        items.sort((a, b) => {
+          const av = a[key];
+          const bv = b[key];
+          if (!av && !bv) return 0;
+          if (!av) return 1;
+          if (!bv) return -1;
+          return new Date(av).getTime() - new Date(bv).getTime();
+        });
+      }
+    }
+    const limited = payload.limit ? items.slice(0, payload.limit) : items;
+    return JSON.stringify({ ok: true, count: limited.length, tasks: limited });
   }
 
   if (cmd === "search") {
@@ -365,6 +456,7 @@ try {
         created.addTag(tag);
       }
     }
+    applyRepeat(created, payload);
     return JSON.stringify({ ok: true, task: serializeTask(created, false) });
   }
 
@@ -391,6 +483,7 @@ try {
     if (payload.estimatedMinutes !== undefined) {
       t.estimatedMinutes = payload.estimatedMinutes === null ? null : Number(payload.estimatedMinutes);
     }
+    applyRepeat(t, payload);
     if (payload.addTags && payload.addTags.length > 0) {
       for (let i = 0; i < payload.addTags.length; i++) {
         const tag = findOrCreateTag(payload.addTags[i], !!payload.createTags);
@@ -404,6 +497,27 @@ try {
       }
     }
     return JSON.stringify({ ok: true, task: serializeTask(t, false) });
+  }
+
+  if (cmd === "project-add") {
+    let folder = null;
+    if (payload.folder) {
+      const fl = flattenedFolders;
+      for (let i = 0; i < fl.length; i++) {
+        if (fl[i].name === payload.folder || fl[i].id.primaryKey === payload.folder) { folder = fl[i]; break; }
+      }
+      if (!folder) throw new Error("Folder not found: " + payload.folder);
+    }
+    const dup = flattenedProjects.filter(x => x.name === payload.name && (x.parentFolder ? x.parentFolder.id.primaryKey : null) === (folder ? folder.id.primaryKey : null));
+    if (dup.length > 0) throw new Error("Project already exists: " + payload.name);
+    const proj = folder ? new Project(payload.name, folder.ending) : new Project(payload.name);
+    if (payload.note) proj.note = payload.note;
+    if (payload.singleton) proj.containsSingletonActions = true;
+    else if (payload.sequential) proj.sequential = true;
+    if (payload.status === "on-hold") proj.status = Project.Status.OnHold;
+    else if (payload.status === "done") proj.status = Project.Status.Done;
+    else if (payload.status === "dropped") proj.status = Project.Status.Dropped;
+    return JSON.stringify({ ok: true, project: serializeProject(proj) });
   }
 
   if (cmd === "move") {
@@ -450,7 +564,9 @@ try {
 """
 
 
-def parse_date_input(raw: str | None, default_hour: int = 0) -> str | None:
+def parse_date_input(
+    raw: str | None, default_hour: int = 0, default_minute: int = 0, default_second: int = 0
+) -> str | None:
     if raw is None:
         return None
     s = raw.strip()
@@ -461,14 +577,14 @@ def parse_date_input(raw: str | None, default_hour: int = 0) -> str | None:
     now = dt.datetime.now(local_tz)
     low = s.lower()
     if low == "today":
-        return now.replace(hour=default_hour, minute=0, second=0, microsecond=0).isoformat()
+        return now.replace(hour=default_hour, minute=default_minute, second=default_second, microsecond=0).isoformat()
     if low == "tomorrow":
         d = now + dt.timedelta(days=1)
-        return d.replace(hour=default_hour, minute=0, second=0, microsecond=0).isoformat()
+        return d.replace(hour=default_hour, minute=default_minute, second=default_second, microsecond=0).isoformat()
 
     if len(s) == 10 and s[4] == "-" and s[7] == "-":
         d = dt.datetime.strptime(s, "%Y-%m-%d").replace(
-            hour=default_hour, minute=0, second=0, microsecond=0, tzinfo=local_tz
+            hour=default_hour, minute=default_minute, second=default_second, microsecond=0, tzinfo=local_tz
         )
         return d.isoformat()
 
@@ -534,12 +650,58 @@ def run_omni(payload: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "error": f"Unexpected output from OmniFocus: {out or err}"}
 
 
+DATE_FIELDS = {
+    "deferDate",
+    "plannedDate",
+    "dueDate",
+    "creationDate",
+    "modificationDate",
+    "completionDate",
+    "droppedDate",
+}
+
+
+def localize_dates(obj: Any, local_tz: dt.tzinfo) -> Any:
+    if isinstance(obj, list):
+        return [localize_dates(x, local_tz) for x in obj]
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if k in DATE_FIELDS and isinstance(v, str) and v:
+                try:
+                    iso = v[:-1] + "+00:00" if v.endswith("Z") else v
+                    out[k] = dt.datetime.fromisoformat(iso).astimezone(local_tz).isoformat(timespec="seconds")
+                    continue
+                except ValueError:
+                    pass
+            out[k] = localize_dates(v, local_tz)
+        return out
+    return obj
+
+
+def project_fields(obj: Any, fields: list[str]) -> Any:
+    if not fields:
+        return obj
+    if isinstance(obj, dict):
+        for list_key in ("tasks", "projects", "tags"):
+            if isinstance(obj.get(list_key), list):
+                obj[list_key] = [
+                    {k: item[k] for k in fields if k in item}
+                    for item in obj[list_key]
+                    if isinstance(item, dict)
+                ]
+        if isinstance(obj.get("task"), dict):
+            obj["task"] = {k: obj["task"][k] for k in fields if k in obj["task"]}
+    return obj
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="of",
         description="Lightweight macOS OmniFocus CLI (JSON output, Omni Automation backed).",
     )
     parser.add_argument("--compact", action="store_true", help="Output compact single-line JSON")
+    parser.add_argument("--utc", action="store_true", help="Keep date fields in UTC instead of local timezone")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_inbox = sub.add_parser("inbox", help="List inbox tasks (active by default)")
@@ -548,6 +710,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inbox.add_argument("--since", help="Only tasks created on or after this date")
     p_inbox.add_argument("--tag", help="Only tasks with this tag")
     p_inbox.add_argument("--exclude-tag", help="Exclude tasks with this tag")
+    p_inbox.add_argument("--fields", help="Comma-separated fields to keep (e.g. id,name,dueDate,tags)")
 
     p_get = sub.add_parser("get", help="Get full details of a single task by ID")
     p_get.add_argument("id", help="OmniFocus task ID")
@@ -564,13 +727,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_tasks.add_argument("--exclude-tag", help="Exclude tasks with this tag")
     p_tasks.add_argument("--flagged", action="store_true", help="Only flagged tasks")
     p_tasks.add_argument("--available", action="store_true", help="Only unblocked/available tasks")
+    p_tasks.add_argument("--today", action="store_true", help="Only tasks due or planned on/before end of today")
     p_tasks.add_argument("--due-before", help="Only tasks due on or before this date")
+    p_tasks.add_argument("--planned-before", help="Only tasks planned on or before this date")
+    p_tasks.add_argument("--sort", choices=["planned", "due", "defer"], help="Sort tasks chronologically")
+    p_tasks.add_argument("--fields", help="Comma-separated fields to keep (e.g. id,name,plannedDate,dueDate,tags)")
     p_tasks.add_argument("--include-completed", action="store_true", help="Include completed and dropped tasks")
     p_tasks.add_argument("--limit", type=int, help="Maximum number of tasks to return")
 
     p_search = sub.add_parser("search", help="Search tasks by name or note")
     p_search.add_argument("query", help="Case-insensitive search query")
     p_search.add_argument("--all", action="store_true", help="Include completed and dropped tasks")
+    p_search.add_argument("--fields", help="Comma-separated fields to keep (e.g. id,name,plannedDate,dueDate,tags)")
     p_search.add_argument("--limit", type=int, help="Maximum number of tasks to return")
 
     p_add = sub.add_parser("add", help="Create a new task (defaults to Inbox)")
@@ -584,6 +752,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--est", type=int, help="Estimated minutes")
     p_add.add_argument("--tag", action="append", default=[], help="Tag to attach (repeatable)")
     p_add.add_argument("--create-tags", action="store_true", help="Create tags if they do not exist")
+    p_add.add_argument("--repeat", help="Repeat rule: iCal RRULE (e.g. 'FREQ=DAILY;INTERVAL=2') or 'clear'")
+    p_add.add_argument("--repeat-from", choices=["completion", "schedule"], default="completion", help="Repeat from completion date (default) or on a fixed schedule")
+    p_add.add_argument("--repeat-anchor", choices=["due", "defer", "planned"], default="due", help="Anchor date for repeat (default: due)")
     p_add.add_argument("--json", help="JSON payload string, or '-' to read JSON from stdin")
 
     p_upd = sub.add_parser("update", help="Update an existing task")
@@ -602,7 +773,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_upd.add_argument("--add-tag", action="append", default=[], help="Tag to add (repeatable)")
     p_upd.add_argument("--remove-tag", action="append", default=[], help="Tag to remove (repeatable)")
     p_upd.add_argument("--create-tags", action="store_true", help="Create tags if they do not exist")
+    p_upd.add_argument("--repeat", help="Repeat rule: iCal RRULE (e.g. 'FREQ=DAILY;INTERVAL=2') or 'clear'")
+    p_upd.add_argument("--repeat-from", choices=["completion", "schedule"], default="completion", help="Repeat from completion date (default) or on a fixed schedule")
+    p_upd.add_argument("--repeat-anchor", choices=["due", "defer", "planned"], default="due", help="Anchor date for repeat (default: due)")
     p_upd.add_argument("--json", help="JSON payload string, or '-' to read JSON from stdin")
+
+    p_padd = sub.add_parser("project-add", help="Create a new project (optionally in a folder)")
+    p_padd.add_argument("name", help="Project name")
+    p_padd.add_argument("--folder", help="Folder name or ID (e.g. Life, Work)")
+    p_padd.add_argument("--note", help="Project note")
+    padd_grp = p_padd.add_mutually_exclusive_group()
+    padd_grp.add_argument("--singleton", action="store_true", help="Single-actions list (tasks independent)")
+    padd_grp.add_argument("--sequential", action="store_true", help="Sequential project")
+    p_padd.add_argument("--status", choices=["active", "on-hold"], default="active", help="Initial project status (default: active)")
 
     p_move = sub.add_parser("move", help="Move a task to a project or back to Inbox")
     p_move.add_argument("id", help="OmniFocus task ID")
@@ -645,6 +828,12 @@ def main() -> None:
     elif cmd == "tags":
         payload["all"] = args.all
     elif cmd == "tasks":
+        local_tz = dt.datetime.now().astimezone().tzinfo
+        today_end = (
+            dt.datetime.now(local_tz).replace(hour=23, minute=59, second=59, microsecond=0).isoformat()
+            if args.today
+            else None
+        )
         payload.update(
             {
                 "project": args.project,
@@ -652,7 +841,10 @@ def main() -> None:
                 "excludeTag": args.exclude_tag,
                 "flagged": args.flagged,
                 "available": args.available,
-                "dueBefore": parse_date_input(args.due_before, 23) if args.due_before else None,
+                "todayEnd": today_end,
+                "dueBefore": parse_date_input(args.due_before, 23, 59, 59) if args.due_before else None,
+                "plannedBefore": parse_date_input(args.planned_before, 23, 59, 59) if args.planned_before else None,
+                "sort": args.sort,
                 "includeCompleted": args.include_completed,
                 "limit": args.limit,
             }
@@ -686,6 +878,11 @@ def main() -> None:
         tags = list(j.get("tags", [])) + list(args.tag)
         if tags:
             payload["tags"] = tags
+        raw_rep = args.repeat if args.repeat is not None else j.get("repeat")
+        if raw_rep is not None:
+            payload["repeat"] = None if str(raw_rep).lower() in ("none", "null", "clear", "") else str(raw_rep)
+            payload["repeatFrom"] = j.get("repeatFrom", args.repeat_from)
+            payload["repeatAnchor"] = j.get("repeatAnchor", args.repeat_anchor)
         payload["createTags"] = bool(args.create_tags or j.get("createTags", False))
     elif cmd == "update":
         j = load_json_arg(args.json)
@@ -722,7 +919,15 @@ def main() -> None:
             payload["addTags"] = add_tags
         if rem_tags:
             payload["removeTags"] = rem_tags
+        raw_rep = args.repeat if args.repeat is not None else j.get("repeat")
+        if raw_rep is not None:
+            payload["repeat"] = None if str(raw_rep).lower() in ("none", "null", "clear", "") else str(raw_rep)
+            payload["repeatFrom"] = j.get("repeatFrom", args.repeat_from)
+            payload["repeatAnchor"] = j.get("repeatAnchor", args.repeat_anchor)
         payload["createTags"] = bool(args.create_tags or j.get("createTags", False))
+    elif cmd == "project-add":
+        payload.update({"name": args.name, "folder": args.folder, "note": args.note,
+                        "singleton": args.singleton, "sequential": args.sequential, "status": args.status})
     elif cmd == "move":
         payload["id"] = args.id
         payload["project"] = args.project
@@ -738,6 +943,14 @@ def main() -> None:
         import time
         time.sleep(args.wait)
         result["waitedSeconds"] = args.wait
+    if result.get("ok"):
+        if not args.utc:
+            local_tz = dt.datetime.now().astimezone().tzinfo
+            result = localize_dates(result, local_tz)
+        raw_fields = getattr(args, "fields", None)
+        if raw_fields:
+            fields = [f.strip() for f in raw_fields.split(",") if f.strip()]
+            result = project_fields(result, fields)
     indent = None if args.compact else 2
     rendered = json.dumps(result, ensure_ascii=False, indent=indent)
     if result.get("ok"):
