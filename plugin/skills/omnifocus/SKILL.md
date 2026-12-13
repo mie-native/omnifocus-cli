@@ -100,6 +100,7 @@ of sync --wait 3
 ## Working Guidelines
 
 1. **Inspect before mutating**: Before moving tasks or assigning tags, run `of projects` / `of tags` to verify exact project/tag names or IDs.
+2. **Always set `defer` for future items**: When creating or scheduling a task that shouldn't be acted on yet (e.g., future events or later-day items), set `--defer` (e.g., event morning `09:00`) so it stays hidden from Available views and reduces visual clutter.
 2. **Preserve user notes**: When recording processing results (e.g., Obsidian note path, Feishu sheet link, or AI summary), use `--append-note` / `appendNote` rather than overwriting `--note`.
 3. **No redundant completion tags**: Mark processed items complete via `of complete <task_id>` (or move them out of Inbox via `of move --project ...`). Do **not** add redundant completion/processed tags — completed status alone is sufficient.
 4. **Invoke bare commands cleanly**: `~/.local/bin` is already on `PATH`. Always invoke bare single commands (`of sync --wait 3`, `of inbox`, etc.) without `~/.local/bin/` path prefixes, `export PATH=...`, or `&&` / `;` chaining so command-prefix permissions match reliably.
