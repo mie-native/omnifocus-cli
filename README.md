@@ -57,11 +57,12 @@ of inbox --all
 # Single task details (including subtasks)
 of get <task_id>
 
-# Active projects / visible tags
+# Active projects / visible tags (tags include native location info)
 of projects
 of projects --all
 of tags
 of tags --all
+of tags --fields id,name,parent,location
 
 # Query tasks across projects
 of tasks --flagged
@@ -95,9 +96,17 @@ of update <task_id> --append-note "[Processed] Archived to Knowledge Base"
 of update <task_id> --add-tag "processed" --create-tags
 of update <task_id> --due clear
 
-# Move task to a project or back to Inbox
+# Move task to a project, under a parent task (subtask), or back to Inbox
 of move <task_id> --project "Work"
+of move <task_id> --parent <parent_task_id>
 of move <task_id> --inbox
+
+# Manage tags (hierarchy + native location binding via OmniFocus AppleScript dictionary)
+of tag-add "Gym" --parent "Hangzhou" --location-name "Hangzhou Gym" --lat 30.2741 --lng 120.1551 --radius 0.5 --trigger arriving
+of tag-update "Gym" --name "Fitness" --radius 1.0 --trigger leaving
+of tag-update "Fitness" --clear-location
+of tag-move "Fitness" --parent "Places"
+of tag-move "Fitness" --top-level
 
 # Complete / undo / drop / sync
 of complete <task_id> [<task_id_2> ...]

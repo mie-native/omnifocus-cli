@@ -29,9 +29,10 @@ of get <task_id>
 of projects
 of projects --all
 
-# List visible tags (or all including hidden)
+# List visible tags (or all including hidden; includes parentId and native location)
 of tags
 of tags --all
+of tags --fields id,name,parent,location
 
 # Query tasks across projects
 of tasks --today --sort planned
@@ -83,9 +84,29 @@ EOF
 # Create a new project (optionally inside a folder)
 of project-add "Growth" --folder Life --singleton --note "..."
 
-# Move a task to a project or back to Inbox
+# Move a task to a project, under a parent task (subtask), or back to Inbox
 of move <task_id> --project "<project_id_or_name>"
+of move <task_id> --parent <parent_task_id>
 of move <task_id> --inbox
+
+# Manage tags: create, rename/visibility/location update, clear location, or re-parent
+of tag-add "Gym" --parent "Hangzhou" --location-name "Hangzhou Gym" --lat 30.2741 --lng 120.1551 --radius 0.5 --trigger arriving
+of tag-update "<tag_id_or_name>" --name "NewName" --radius 1.0 --trigger leaving
+of tag-update "<tag_id_or_name>" --hidden   # or --active / --no-next-action / --allows-next-action
+of tag-update "<tag_id_or_name>" --clear-location
+of tag-update "<tag_id_or_name>" --json - <<'EOF'
+{
+  "location": {
+    "name": "Office",
+    "latitude": 30.2719,
+    "longitude": 119.989,
+    "radius": 0.5,
+    "trigger": "arriving"
+  }
+}
+EOF
+of tag-move "<tag_id_or_name>" --parent "<parent_tag_id_or_name>"
+of tag-move "<tag_id_or_name>" --top-level
 
 # Mark tasks complete / incomplete / dropped
 of complete <task_id> [<task_id_2> ...]

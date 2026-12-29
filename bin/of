@@ -39,8 +39,9 @@ function run() {
     }
   }
   const code = "((payload) => {\n" + rawEngine + "\n})(JSON.parse(" + JSON.stringify(rawPayload) + "));";
+  let rawOut;
   try {
-    return app.evaluateJavascript(code);
+    rawOut = app.evaluateJavascript(code);
   } catch (e) {
     return JSON.stringify({
       ok: false,
@@ -48,6 +49,48 @@ function run() {
              " (Ensure OmniFocus is running and Omni Automation via AppleScript is allowed in Settings > Automation.)"
     });
   }
+  function normalizeLocation(loc) {
+    if (!loc || typeof loc !== "object") return null;
+    const hasAnchor =
+      (loc.name !== undefined && loc.name !== null && loc.name !== "") ||
+      (loc.latitude !== undefined && loc.latitude !== null) ||
+      (loc.longitude !== undefined && loc.longitude !== null);
+    if (!hasAnchor) return null;
+    const out = {};
+    if (loc.name !== undefined && loc.name !== null) out.name = String(loc.name);
+    if (loc.latitude !== undefined && loc.latitude !== null) out.latitude = Number(loc.latitude);
+    if (loc.longitude !== undefined && loc.longitude !== null) out.longitude = Number(loc.longitude);
+    if (loc.altitude !== undefined && loc.altitude !== null) out.altitude = Number(loc.altitude);
+    if (loc.radius !== undefined && loc.radius !== null) out.radius = Number(loc.radius);
+    if (loc.trigger !== undefined && loc.trigger !== null) out.trigger = String(loc.trigger);
+    return out;
+  }
+  if (parsed.command === "tags" || parsed.command === "tag-add" || parsed.command === "tag-update" || parsed.command === "tag-move") {
+    try {
+      const obj = JSON.parse(rawOut);
+      if (obj && obj.ok) {
+        const doc = app.defaultDocument();
+        if (parsed.command === "tags" && Array.isArray(obj.tags)) {
+          const ids = doc.flattenedTags.id();
+          const locs = doc.flattenedTags.location();
+          const locMap = {};
+          for (let i = 0; i < ids.length; i++) {
+            locMap[ids[i]] = normalizeLocation(locs[i]);
+          }
+          for (let i = 0; i < obj.tags.length; i++) {
+            const tid = obj.tags[i].id;
+            obj.tags[i].location = Object.prototype.hasOwnProperty.call(locMap, tid) ? locMap[tid] : null;
+          }
+        } else if (obj.tag && obj.tag.id) {
+          obj.tag.location = normalizeLocation(doc.flattenedTags.byId(obj.tag.id).location());
+        }
+        return JSON.stringify(obj);
+      }
+    } catch (e) {
+      // Fall back to rawOut if JXA location enrichment fails unexpectedly.
+    }
+  }
+  return rawOut;
 }
 """
 
@@ -241,11 +284,13 @@ function serializeTag(tag) {
     id: tag.id.primaryKey,
     name: tag.name || "",
     parent: tag.parent ? tag.parent.name : null,
+    parentId: tag.parent ? tag.parent.id.primaryKey : null,
     hidden: !tag.active,
     effectivelyHidden: !tag.effectiveActive,
     allowsNextAction: !!tag.allowsNextAction,
     availableTaskCount: tag.availableTasks.length,
     remainingTaskCount: tag.remainingTasks.length,
+    location: null,
   };
 }
 
@@ -271,6 +316,29 @@ function findProject(ref) {
     throw new Error("Ambiguous project name '" + ref + "'; specify project ID instead");
   }
   throw new Error("Project not found: " + ref);
+}
+
+function findTag(ref) {
+  const byId = Tag.byIdentifier(ref);
+  if (byId) return byId;
+  const lower = ref.toLowerCase();
+  const exact = [];
+  const ci = [];
+  const all = flattenedTags;
+  for (let i = 0; i < all.length; i++) {
+    const tag = all[i];
+    if (tag.name === ref) exact.push(tag);
+    else if (tag.name.toLowerCase() === lower) ci.push(tag);
+  }
+  if (exact.length === 1) return exact[0];
+  if (exact.length > 1) {
+    throw new Error("Ambiguous tag name '" + ref + "'; specify tag ID instead");
+  }
+  if (ci.length === 1) return ci[0];
+  if (ci.length > 1) {
+    throw new Error("Ambiguous tag name '" + ref + "'; specify tag ID instead");
+  }
+  throw new Error("Tag not found: " + ref);
 }
 
 function findOrCreateTag(ref, createIfMissing) {
@@ -527,10 +595,69 @@ try {
     } else if (payload.project) {
       const proj = findProject(payload.project);
       moveTasks([t], proj.ending);
+    } else if (payload.parent) {
+      const parent = findTaskById(payload.parent);
+      let cur = parent;
+      let guard = 0;
+      while (cur && guard < 100) {
+        guard++;
+        if (cur.id.primaryKey === t.id.primaryKey) {
+          throw new Error("Cannot move a task under itself or one of its descendants");
+        }
+        cur = cur.parent;
+      }
+      moveTasks([t], parent.ending);
     } else {
-      throw new Error("Specify either --project or --inbox");
+      throw new Error("Specify --project, --parent, or --inbox");
     }
     return JSON.stringify({ ok: true, task: serializeTask(t, false) });
+  }
+
+  if (cmd === "tag-add") {
+    const parent = payload.parent ? findTag(payload.parent) : null;
+    const parentId = parent ? parent.id.primaryKey : null;
+    const dup = flattenedTags.filter(
+      x => x.name === payload.name && (x.parent ? x.parent.id.primaryKey : null) === parentId
+    );
+    if (dup.length > 0) {
+      throw new Error("Tag already exists: " + payload.name);
+    }
+    const tag = parent ? new Tag(payload.name, parent.ending) : new Tag(payload.name);
+    if (payload.hidden) tag.active = false;
+    if (payload.allowsNextAction === false) tag.allowsNextAction = false;
+    return JSON.stringify({ ok: true, tag: serializeTag(tag) });
+  }
+
+  if (cmd === "tag-update") {
+    const tag = findTag(payload.tag);
+    if (payload.name !== undefined && payload.name !== null) tag.name = payload.name;
+    if (payload.hidden !== undefined && payload.hidden !== null) tag.active = !payload.hidden;
+    if (payload.allowsNextAction !== undefined && payload.allowsNextAction !== null) {
+      tag.allowsNextAction = !!payload.allowsNextAction;
+    }
+    return JSON.stringify({ ok: true, tag: serializeTag(tag) });
+  }
+
+  if (cmd === "tag-move") {
+    const tag = findTag(payload.tag);
+    if (payload.topLevel) {
+      moveTags([tag], tags.ending);
+    } else if (payload.parent) {
+      const parent = findTag(payload.parent);
+      let cur = parent;
+      let guard = 0;
+      while (cur && guard < 100) {
+        guard++;
+        if (cur.id.primaryKey === tag.id.primaryKey) {
+          throw new Error("Cannot move a tag under itself or one of its descendants");
+        }
+        cur = cur.parent;
+      }
+      moveTags([tag], parent.ending);
+    } else {
+      throw new Error("Specify either --parent or --top-level");
+    }
+    return JSON.stringify({ ok: true, tag: serializeTag(tag) });
   }
 
   if (cmd === "complete") {
@@ -679,6 +806,195 @@ def localize_dates(obj: Any, local_tz: dt.tzinfo) -> Any:
     return obj
 
 
+def fail_json(msg: str, code: int = 2) -> None:
+    print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False), file=sys.stderr)
+    sys.exit(code)
+
+
+def normalize_trigger(raw: str) -> str:
+    low = str(raw).strip().lower()
+    if low in ("arriving", "arrive", "notify when arriving"):
+        return "notify when arriving"
+    if low in ("leaving", "leave", "notify when leaving"):
+        return "notify when leaving"
+    fail_json(
+        f"Invalid location trigger '{raw}'. Use 'arriving' ('notify when arriving') or 'leaving' ('notify when leaving')."
+    )
+    raise AssertionError("unreachable")
+
+
+def as_string_expr(s: str) -> str:
+    parts = s.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    escaped = ['"' + p.replace("\\", "\\\\").replace('"', '\\"') + '"' for p in parts]
+    return " & linefeed & ".join(escaped)
+
+
+def parse_location_spec(
+    args: argparse.Namespace, j: dict[str, Any], allow_clear: bool = False
+) -> tuple[str | None, dict[str, Any] | None]:
+    clear_flag = bool(getattr(args, "clear_location", False))
+    json_has_loc = "location" in j
+    json_loc = j.get("location") if json_has_loc else None
+
+    cli_loc: dict[str, Any] = {}
+    if getattr(args, "location_name", None) is not None:
+        cli_loc["name"] = args.location_name
+    if getattr(args, "lat", None) is not None:
+        cli_loc["latitude"] = args.lat
+    if getattr(args, "lng", None) is not None:
+        cli_loc["longitude"] = args.lng
+    if getattr(args, "radius", None) is not None:
+        cli_loc["radius"] = args.radius
+    if getattr(args, "altitude", None) is not None:
+        cli_loc["altitude"] = args.altitude
+    if getattr(args, "trigger", None) is not None:
+        cli_loc["trigger"] = args.trigger
+
+    if clear_flag or (allow_clear and json_has_loc and json_loc is None):
+        if cli_loc:
+            fail_json("Cannot combine --clear-location with location fields.")
+        return ("clear", None)
+
+    if not cli_loc and not json_has_loc:
+        return (None, None)
+
+    merged: dict[str, Any] = {}
+    if json_has_loc:
+        if not isinstance(json_loc, dict):
+            fail_json("'location' in JSON must be an object or null.")
+        for k in ("name", "latitude", "longitude", "radius", "altitude", "trigger"):
+            if k in json_loc and json_loc[k] is not None:
+                merged[k] = json_loc[k]
+        if "lat" in json_loc and json_loc["lat"] is not None and "latitude" not in merged:
+            merged["latitude"] = json_loc["lat"]
+        if "lng" in json_loc and json_loc["lng"] is not None and "longitude" not in merged:
+            merged["longitude"] = json_loc["lng"]
+    merged.update(cli_loc)
+
+    if "latitude" in merged:
+        try:
+            merged["latitude"] = float(merged["latitude"])
+        except (TypeError, ValueError):
+            fail_json(f"Invalid latitude: {merged['latitude']}")
+        if not (-90.0 <= merged["latitude"] <= 90.0):
+            fail_json("Latitude must be between -90 and 90.")
+    if "longitude" in merged:
+        try:
+            merged["longitude"] = float(merged["longitude"])
+        except (TypeError, ValueError):
+            fail_json(f"Invalid longitude: {merged['longitude']}")
+        if not (-180.0 <= merged["longitude"] <= 180.0):
+            fail_json("Longitude must be between -180 and 180.")
+    if "radius" in merged:
+        try:
+            merged["radius"] = float(merged["radius"])
+        except (TypeError, ValueError):
+            fail_json(f"Invalid radius: {merged['radius']}")
+        if not (0.1 <= merged["radius"] <= 10.0):
+            fail_json("Radius must be between 0.1 and 10 km (OmniFocus limit).")
+    if "altitude" in merged:
+        try:
+            merged["altitude"] = float(merged["altitude"])
+        except (TypeError, ValueError):
+            fail_json(f"Invalid altitude: {merged['altitude']}")
+    if "trigger" in merged:
+        merged["trigger"] = normalize_trigger(merged["trigger"])
+    if "name" in merged:
+        merged["name"] = str(merged["name"])
+
+    return ("set", merged)
+
+
+def apply_tag_location(
+    tag_id: str,
+    op: str,
+    loc: dict[str, Any] | None,
+    existing_loc: dict[str, Any] | None = None,
+) -> tuple[bool, dict[str, Any] | None, str | None]:
+    if op == "clear":
+        script = (
+            'tell application "OmniFocus"\n'
+            '  tell default document\n'
+            f'    set t to first flattened tag whose id is {as_string_expr(tag_id)}\n'
+            '    set location of t to missing value\n'
+            '  end tell\n'
+            'end tell\n'
+        )
+        proc = subprocess.run(["/usr/bin/osascript", "-"], input=script, text=True, capture_output=True)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or f"osascript exited with code {proc.returncode}").strip()
+            return (False, None, f"Failed to clear tag location: {err}")
+        return (True, None, None)
+
+    final_loc: dict[str, Any] = {}
+    if isinstance(existing_loc, dict):
+        final_loc.update(existing_loc)
+    if isinstance(loc, dict):
+        final_loc.update(loc)
+
+    missing = [k for k in ("name", "latitude", "longitude") if k not in final_loc or final_loc[k] in (None, "")]
+    if missing:
+        return (
+            False,
+            None,
+            f"Setting tag location requires --location-name, --lat, and --lng (missing: {', '.join(missing)}).",
+        )
+
+    fields = [
+        f"name:{as_string_expr(str(final_loc['name']))}",
+        f"latitude:{final_loc['latitude']}",
+        f"longitude:{final_loc['longitude']}",
+    ]
+    if final_loc.get("altitude") is not None:
+        fields.append(f"altitude:{final_loc['altitude']}")
+    if final_loc.get("radius") is not None:
+        fields.append(f"radius:{final_loc['radius']}")
+    if final_loc.get("trigger") is not None:
+        trig = normalize_trigger(final_loc["trigger"])
+        fields.append(f"trigger:{trig}")
+
+    record = "{" + ", ".join(fields) + "}"
+    script = (
+        'tell application "OmniFocus"\n'
+        '  tell default document\n'
+        f'    set t to first flattened tag whose id is {as_string_expr(tag_id)}\n'
+        f'    set location of t to {record}\n'
+        '  end tell\n'
+        'end tell\n'
+    )
+    proc = subprocess.run(["/usr/bin/osascript", "-"], input=script, text=True, capture_output=True)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"osascript exited with code {proc.returncode}").strip()
+        return (False, None, f"Failed to set tag location: {err}")
+
+    # Read back normalized location via JXA so returned object matches OmniFocus state.
+    read_jxa = (
+        'const app = Application("OmniFocus");\n'
+        f'const loc = app.defaultDocument().flattenedTags.byId({json.dumps(tag_id)}).location();\n'
+        'if (!loc || typeof loc !== "object") { "null"; } else {\n'
+        '  const hasAnchor = (loc.name !== undefined && loc.name !== null && loc.name !== "") || '
+        '(loc.latitude !== undefined && loc.latitude !== null) || (loc.longitude !== undefined && loc.longitude !== null);\n'
+        '  if (!hasAnchor) { "null"; } else {\n'
+        '    const out = {};\n'
+        '    if (loc.name !== undefined && loc.name !== null) out.name = String(loc.name);\n'
+        '    if (loc.latitude !== undefined && loc.latitude !== null) out.latitude = Number(loc.latitude);\n'
+        '    if (loc.longitude !== undefined && loc.longitude !== null) out.longitude = Number(loc.longitude);\n'
+        '    if (loc.altitude !== undefined && loc.altitude !== null) out.altitude = Number(loc.altitude);\n'
+        '    if (loc.radius !== undefined && loc.radius !== null) out.radius = Number(loc.radius);\n'
+        '    if (loc.trigger !== undefined && loc.trigger !== null) out.trigger = String(loc.trigger);\n'
+        '    JSON.stringify(out);\n'
+        '  }\n'
+        '}\n'
+    )
+    rproc = subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", "-"], input=read_jxa, text=True, capture_output=True)
+    if rproc.returncode == 0 and (rproc.stdout or "").strip():
+        try:
+            return (True, json.loads(rproc.stdout.strip()), None)
+        except json.JSONDecodeError:
+            pass
+    return (True, final_loc, None)
+
+
 def project_fields(obj: Any, fields: list[str]) -> Any:
     if not fields:
         return obj
@@ -690,8 +1006,9 @@ def project_fields(obj: Any, fields: list[str]) -> Any:
                     for item in obj[list_key]
                     if isinstance(item, dict)
                 ]
-        if isinstance(obj.get("task"), dict):
-            obj["task"] = {k: obj["task"][k] for k in fields if k in obj["task"]}
+        for single_key in ("task", "tag"):
+            if isinstance(obj.get(single_key), dict):
+                obj[single_key] = {k: obj[single_key][k] for k in fields if k in obj[single_key]}
     return obj
 
 
@@ -718,8 +1035,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_proj = sub.add_parser("projects", help="List projects (active by default)")
     p_proj.add_argument("--all", action="store_true", help="Include done, dropped, and on-hold projects")
 
-    p_tags = sub.add_parser("tags", help="List tags (visible by default)")
+    p_tags = sub.add_parser("tags", help="List tags (visible by default, includes location)")
     p_tags.add_argument("--all", action="store_true", help="Include hidden tags")
+    p_tags.add_argument("--fields", help="Comma-separated fields to keep (e.g. id,name,parent,location)")
 
     p_tasks = sub.add_parser("tasks", help="Query tasks across projects")
     p_tasks.add_argument("--project", help="Filter by project ID or name")
@@ -787,11 +1105,49 @@ def build_parser() -> argparse.ArgumentParser:
     padd_grp.add_argument("--sequential", action="store_true", help="Sequential project")
     p_padd.add_argument("--status", choices=["active", "on-hold"], default="active", help="Initial project status (default: active)")
 
-    p_move = sub.add_parser("move", help="Move a task to a project or back to Inbox")
+    p_move = sub.add_parser("move", help="Move a task to a project, under a parent task, or back to Inbox")
     p_move.add_argument("id", help="OmniFocus task ID")
     mv_grp = p_move.add_mutually_exclusive_group(required=True)
     mv_grp.add_argument("--project", help="Target project ID or name")
+    mv_grp.add_argument("--parent", help="Target parent task ID (nest as subtask)")
     mv_grp.add_argument("--inbox", action="store_true", help="Move task back to Inbox")
+
+    p_tadd = sub.add_parser("tag-add", help="Create a new tag (optionally nested or with a location)")
+    p_tadd.add_argument("name", nargs="?", help="Tag name (or pass via --json)")
+    p_tadd.add_argument("--parent", help="Parent tag ID or name")
+    p_tadd.add_argument("--hidden", action="store_true", help="Create tag as hidden (active=false)")
+    p_tadd.add_argument("--no-next-action", action="store_true", help="Set allowsNextAction=false (on-hold tag)")
+    p_tadd.add_argument("--location-name", help="Location display name")
+    p_tadd.add_argument("--lat", "--latitude", dest="lat", type=float, help="Location latitude (-90 to 90)")
+    p_tadd.add_argument("--lng", "--longitude", dest="lng", type=float, help="Location longitude (-180 to 180)")
+    p_tadd.add_argument("--radius", type=float, help="Location geofence radius in km (0.1 to 10)")
+    p_tadd.add_argument("--altitude", type=float, help="Location altitude in meters")
+    p_tadd.add_argument("--trigger", help="Location trigger: arriving | leaving | 'notify when arriving' | 'notify when leaving'")
+    p_tadd.add_argument("--json", help="JSON payload string, or '-' to read JSON from stdin")
+
+    p_tupd = sub.add_parser("tag-update", help="Update a tag's name, visibility, status, or location")
+    p_tupd.add_argument("tag", help="Tag ID or name")
+    p_tupd.add_argument("--name", help="New tag name")
+    vis_grp = p_tupd.add_mutually_exclusive_group()
+    vis_grp.add_argument("--hidden", action="store_true", help="Hide tag (active=false)")
+    vis_grp.add_argument("--active", action="store_true", help="Unhide tag (active=true)")
+    ana_grp = p_tupd.add_mutually_exclusive_group()
+    ana_grp.add_argument("--allows-next-action", action="store_true", help="Set allowsNextAction=true")
+    ana_grp.add_argument("--no-next-action", action="store_true", help="Set allowsNextAction=false")
+    p_tupd.add_argument("--location-name", help="Location display name")
+    p_tupd.add_argument("--lat", "--latitude", dest="lat", type=float, help="Location latitude (-90 to 90)")
+    p_tupd.add_argument("--lng", "--longitude", dest="lng", type=float, help="Location longitude (-180 to 180)")
+    p_tupd.add_argument("--radius", type=float, help="Location geofence radius in km (0.1 to 10)")
+    p_tupd.add_argument("--altitude", type=float, help="Location altitude in meters")
+    p_tupd.add_argument("--trigger", help="Location trigger: arriving | leaving | 'notify when arriving' | 'notify when leaving'")
+    p_tupd.add_argument("--clear-location", action="store_true", help="Clear location bound to this tag")
+    p_tupd.add_argument("--json", help="JSON payload string, or '-' to read JSON from stdin")
+
+    p_tmove = sub.add_parser("tag-move", help="Move a tag under a parent tag or to top level")
+    p_tmove.add_argument("tag", help="Tag ID or name")
+    tmv_grp = p_tmove.add_mutually_exclusive_group(required=True)
+    tmv_grp.add_argument("--parent", help="Target parent tag ID or name")
+    tmv_grp.add_argument("--top-level", action="store_true", help="Move tag to top level")
 
     p_comp = sub.add_parser("complete", help="Mark one or more tasks complete")
     p_comp.add_argument("ids", nargs="+", help="One or more task IDs")
@@ -810,6 +1166,9 @@ def main() -> None:
     args = parser.parse_args()
     cmd = args.command
     payload: dict[str, Any] = {"command": cmd}
+
+    location_op: str | None = None
+    location_data: dict[str, Any] | None = None
 
     if cmd == "inbox":
         payload.update(
@@ -931,7 +1290,51 @@ def main() -> None:
     elif cmd == "move":
         payload["id"] = args.id
         payload["project"] = args.project
+        payload["parent"] = args.parent
         payload["inbox"] = args.inbox
+    elif cmd == "tag-add":
+        j = load_json_arg(args.json)
+        name = args.name if args.name is not None else j.get("name")
+        if not name:
+            fail_json("Tag name is required (positional or via --json)")
+        payload["name"] = name
+        if args.parent is not None or "parent" in j:
+            payload["parent"] = args.parent if args.parent is not None else j.get("parent")
+        if args.hidden or "hidden" in j:
+            payload["hidden"] = True if args.hidden else bool(j.get("hidden"))
+        if args.no_next_action:
+            payload["allowsNextAction"] = False
+        elif "allowsNextAction" in j:
+            payload["allowsNextAction"] = bool(j["allowsNextAction"])
+        location_op, location_data = parse_location_spec(args, j, allow_clear=False)
+        if location_op == "set" and location_data is not None:
+            missing = [k for k in ("name", "latitude", "longitude") if k not in location_data or location_data[k] in (None, "")]
+            if missing:
+                fail_json(
+                    f"Setting tag location requires --location-name, --lat, and --lng (missing: {', '.join(missing)})."
+                )
+    elif cmd == "tag-update":
+        j = load_json_arg(args.json)
+        payload["tag"] = args.tag
+        if args.name is not None or "name" in j:
+            payload["name"] = args.name if args.name is not None else j.get("name")
+        if args.hidden:
+            payload["hidden"] = True
+        elif args.active:
+            payload["hidden"] = False
+        elif "hidden" in j:
+            payload["hidden"] = bool(j["hidden"])
+        if args.allows_next_action:
+            payload["allowsNextAction"] = True
+        elif args.no_next_action:
+            payload["allowsNextAction"] = False
+        elif "allowsNextAction" in j:
+            payload["allowsNextAction"] = bool(j["allowsNextAction"])
+        location_op, location_data = parse_location_spec(args, j, allow_clear=True)
+    elif cmd == "tag-move":
+        payload["tag"] = args.tag
+        payload["parent"] = args.parent
+        payload["topLevel"] = args.top_level
     elif cmd == "complete":
         payload["ids"] = args.ids
         payload["undo"] = args.undo
@@ -939,6 +1342,14 @@ def main() -> None:
         payload["ids"] = args.ids
 
     result = run_omni(payload)
+    if result.get("ok") and location_op in ("set", "clear") and isinstance(result.get("tag"), dict):
+        tag_id = result["tag"]["id"]
+        existing_loc = result["tag"].get("location") if cmd == "tag-update" else None
+        loc_ok, updated_loc, loc_err = apply_tag_location(tag_id, location_op, location_data, existing_loc)
+        if not loc_ok:
+            result = {"ok": False, "error": loc_err}
+        else:
+            result["tag"]["location"] = updated_loc
     if cmd == "sync" and result.get("ok") and getattr(args, "wait", 0.0) > 0:
         import time
         time.sleep(args.wait)
